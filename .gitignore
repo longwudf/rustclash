@@ -1,0 +1,11 @@
+/target
+/dist
+*.key
+*.seed
+*.rpkg
+*.ipk
+*.tar.gz
+*.exe
+/data
+.DS_Store
+Thumbs.db

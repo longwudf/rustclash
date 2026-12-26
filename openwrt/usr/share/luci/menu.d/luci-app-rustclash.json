@@ -1,0 +1,10 @@
+{
+	"admin/services/rustclash": {
+		"title": "RustClash",
+		"order": 50,
+		"action": {
+			"type": "view",
+			"path": "rustclash/index"
+		}
+	}
+}
