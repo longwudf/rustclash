@@ -90,12 +90,12 @@ fn parse_args() -> CliArgs {
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "--version" => {
-                println!("RustClash v1.0.1 (Pure Rust OpenWrt Edition)");
+                println!("RustClash v1.0.2 (Pure Rust OpenWrt Edition)");
                 std::process::exit(0);
             }
             "-h" | "--help" => {
                 println!(
-                    "RustClash v1.0.1 — Pure Rust zero-GC OpenClash engine for OpenWrt\n\
+                    "RustClash v1.0.2 — Pure Rust zero-GC OpenClash engine for OpenWrt\n\
                      Repo: https://github.com/longwudf/rustclash\n\n\
                      Options:\n\
                        --web-addr <IP:PORT>       Web UI & Clash API (default 127.0.0.1:9090)\n\
@@ -185,7 +185,7 @@ async fn async_main() -> std::io::Result<()> {
     std::fs::create_dir_all(&cli.data_dir)?;
 
     let roots_ok = tls::init_roots(&cli.data_dir.to_string_lossy());
-    eprintln!("RustClash v1.0.1 starting (system CA roots loaded: {roots_ok})");
+    eprintln!("RustClash v1.0.2 starting (system CA roots loaded: {roots_ok})");
 
     let state = state::AppState::init(
         cli.lan_ip,

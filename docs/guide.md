@@ -15,11 +15,11 @@
 
 ### 方式一：安装 `.ipk` 包（推荐）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.1-1_aarch64_generic.ipk`），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.2-1_aarch64_generic.ipk`），上传到路由器 `/tmp/` 后执行：
 
 ```sh
 opkg update
-opkg install /tmp/rustclash_1.0.1-1_aarch64_generic.ipk
+opkg install /tmp/rustclash_1.0.2-1_aarch64_generic.ipk
 ```
 
 安装完成后会自动启用并启动服务：
@@ -31,7 +31,7 @@ opkg install /tmp/rustclash_1.0.1-1_aarch64_generic.ipk
 压缩包中的脚本依赖 OpenWrt 的目录结构和服务管理工具。请在解压前核对校验值。
 
 ```sh
-tar -xzf rustclash-1.0.1-linux-aarch64_generic.tar.gz
+tar -xzf rustclash-1.0.2-linux-aarch64_generic.tar.gz
 cd rustclash && ./install.sh
 ```
 
@@ -83,3 +83,9 @@ config rustclash 'config'
 ```
 
 推送 `v*` 标签至 GitHub 后，`.github/workflows/release.yml` 将自动构建 `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 多架构 `.ipk` 与 `.tar.gz` 并发布至 GitHub Releases。
+
+## 首页分流选择
+
+选择「大陆」「海外」「关闭」或「自定义」会同时切换到规则模式。大陆预设让大陆域名直连，其余域名走代理。海外预设只代理内置海外列表中的域名。关闭表示关闭区域绕过，域名默认走代理。自定义预设在规则未命中时直连。设备策略和自定义规则仍按原有顺序优先匹配，导入的 MATCH 规则可能覆盖预设。
+
+直连和全局模式下不选中任何预设。切回规则模式可恢复上次选择。核心暂停时只保存选择，不自动启动。切换影响新的 DNS 查询和连接，现有长连接保持原路径。混合代理选用固定出口时独立于首页分流。可在「插件设置」的「内核测试」中检查规则命中。
