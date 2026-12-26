@@ -54,7 +54,7 @@ function main() {
   const args = process.argv.slice(2);
   const binPath = args[0];
   const arch = args[1] || "aarch64_generic";
-  const version = args[2] || "1.0.0";
+  const version = args[2] || "1.0.1";
   const release = args[3] || "1";
   if (!binPath || !fs.existsSync(binPath)) {
     throw new Error("Usage: node scripts/build-ipk.cjs <binary-path> [openwrt-arch] [version] [release]");
@@ -116,7 +116,8 @@ function main() {
     "[ -n \"${IPKG_INSTROOT}\" ] || {",
     "  chmod +x /usr/bin/rustclash /etc/init.d/rustclash",
     "  /etc/init.d/rustclash enable >/dev/null 2>&1 || true",
-    "  /etc/init.d/rustclash restart >/dev/null 2>&1 || true",
+    "  /etc/init.d/rustclash restart || exit 1",
+    "  echo \"RustClash: use admin and the password in /etc/rustclash/admin.token on a trusted LAN.\"",
     "  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true",
     "}",
     "exit 0",

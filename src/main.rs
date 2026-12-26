@@ -1,7 +1,9 @@
+mod auth;
 mod config;
 mod dns;
 mod geosite;
 mod groups;
+mod health;
 mod inbound;
 mod netutil;
 mod outbound;
@@ -50,7 +52,7 @@ fn parse_args() -> CliArgs {
     let mut web_addr: SocketAddr = std::env::var("RUSTCLASH_WEB_ADDR")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 9090));
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 9090));
     let mut dns_addr: SocketAddr = std::env::var("RUSTCLASH_DNS_ADDR")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -88,15 +90,15 @@ fn parse_args() -> CliArgs {
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "--version" => {
-                println!("RustClash v1.0.0 (Pure Rust OpenWrt Edition)");
+                println!("RustClash v1.0.1 (Pure Rust OpenWrt Edition)");
                 std::process::exit(0);
             }
             "-h" | "--help" => {
                 println!(
-                    "RustClash v1.0.0 — Pure Rust zero-GC OpenClash engine for OpenWrt\n\
+                    "RustClash v1.0.1 — Pure Rust zero-GC OpenClash engine for OpenWrt\n\
                      Repo: https://github.com/longwudf/rustclash\n\n\
                      Options:\n\
-                       --web-addr <IP:PORT>       Web UI & Clash API (default 0.0.0.0:9090)\n\
+                       --web-addr <IP:PORT>       Web UI & Clash API (default 127.0.0.1:9090)\n\
                        --dns-addr <IP:PORT>       DNS listener (default 127.0.0.1:7874)\n\
                        --redir-addr <IP:PORT>     Transparent TCP redirect (default 0.0.0.0:7892)\n\
                        --lan-ip <IP>              Router LAN IPv4 for mixed proxy/PAC (default 0.0.0.0)\n\
@@ -172,15 +174,18 @@ fn main() {
         .build()
         .expect("failed to create tokio runtime");
 
-    rt.block_on(async_main());
+    if let Err(e) = rt.block_on(async_main()) {
+        eprintln!("Core service failed: {e}");
+        std::process::exit(1);
+    }
 }
 
-async fn async_main() {
+async fn async_main() -> std::io::Result<()> {
     let cli = parse_args();
-    let _ = std::fs::create_dir_all(&cli.data_dir);
+    std::fs::create_dir_all(&cli.data_dir)?;
 
     let roots_ok = tls::init_roots(&cli.data_dir.to_string_lossy());
-    eprintln!("RustClash v1.0.0 starting (system CA roots loaded: {roots_ok})");
+    eprintln!("RustClash v1.0.1 starting (system CA roots loaded: {roots_ok})");
 
     let state = state::AppState::init(
         cli.lan_ip,
@@ -189,37 +194,34 @@ async fn async_main() {
         cli.assets_dir,
         cli.lan_bridge,
     );
+
+    let (dns_addr, redir_addr, web_addr) = (cli.dns_addr, cli.redir_addr, cli.web_addr);
+    let token = auth::load_token(&state.data_dir, &state.config.read().unwrap().controller_secret)?;
+
+    // Bind every mandatory socket before serving health or handing DNS to the router.
+    let udp = tokio::net::UdpSocket::bind(dns_addr).await?;
+    let tcp = tokio::net::TcpListener::bind(dns_addr).await?;
+    let redir = tokio::net::TcpListener::bind(redir_addr).await?;
+    let web = tokio::net::TcpListener::bind(web_addr).await?;
+    let (health, udp_probe, tcp_probe, redir_probe) = health::Health::new();
     state.start_background_tasks();
+    if let Some(path) = std::env::var_os("RUSTCLASH_READY_FILE") {
+        std::fs::write(path, std::process::id().to_string())?;
+    }
+    eprintln!("RustClash listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
+    // No detached core tasks. If any listener fails, stop serving /health and let
+    // the host supervisor restore networking and restart this process.
+    let result = tokio::select! {
+        r = dns::run_dns_servers(udp, tcp, state.dns.clone(), udp_probe, tcp_probe) => r,
+        r = inbound::run_redirect_server(redir, state.clone(), redir_probe) => r,
+        r = web::run_web_server(web, state.clone(), std::sync::Arc::new(health), token) => r,
+        _ = wait_for_shutdown(&state) => Ok(()),
+    };
+    state.telemetry.disconnect_all();
+    result
+}
 
-    eprintln!(
-        "RustClash listening: web={} dns={} redir={} upstream_dns={}",
-        cli.web_addr, cli.dns_addr, cli.redir_addr, cli.upstream_dns
-    );
-
-    let dns_state = state.dns.clone();
-    let dns_addr = cli.dns_addr;
-    tokio::spawn(async move {
-        if let Err(e) = dns::run_dns_servers(dns_addr, dns_state).await {
-            eprintln!("DNS server error: {e}");
-        }
-    });
-
-    let redir_state = state.clone();
-    let redir_addr = cli.redir_addr;
-    tokio::spawn(async move {
-        if let Err(e) = inbound::run_redirect_server(redir_addr, redir_state).await {
-            eprintln!("Redirect server error: {e}");
-        }
-    });
-
-    let web_state = state.clone();
-    let web_addr = cli.web_addr;
-    tokio::spawn(async move {
-        if let Err(e) = web::run_web_server(web_addr, web_state).await {
-            eprintln!("Web server error: {e}");
-        }
-    });
-
+async fn wait_for_shutdown(_state: &std::sync::Arc<state::AppState>) {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{signal, SignalKind};
@@ -231,7 +233,7 @@ async fn async_main() {
                 _ = sigterm.recv() => break,
                 _ = sigint.recv() => break,
                 _ = sighup.recv() => {
-                    state.reload_from_disk();
+                    _state.reload_from_disk();
                 }
             }
         }
@@ -240,7 +242,4 @@ async fn async_main() {
     {
         let _ = tokio::signal::ctrl_c().await;
     }
-
-    eprintln!("RustClash shutting down cleanly");
-    state.telemetry.disconnect_all();
 }

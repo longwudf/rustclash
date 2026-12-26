@@ -9,7 +9,7 @@ return view.extend({
 
 	render: function() {
 		var port = uci.get('rustclash', 'config', 'web_port') || '9090';
-		var url = window.location.protocol + '//' + window.location.hostname + ':' + port + '/';
+		var url = 'http://' + window.location.hostname + ':' + port + '/';
 
 		return E('div', { 'class': 'cbi-map' }, [
 			E('div', {
@@ -31,7 +31,8 @@ return view.extend({
 					}, 'GitHub 仓库')
 				])
 			]),
-			E('iframe', {
+			E('p', {}, '管理用户名为 admin，首次启动后请通过 SSH 查看 /etc/rustclash/admin.token。仅在可信网络中使用 HTTP。'),
+			window.location.protocol === 'https:' ? E('p', {}, '请点击上方按钮在新窗口打开面板。') : E('iframe', {
 				'src': url,
 				'style': 'width:100%;height:calc(100vh - 150px);min-height:680px;border:1px solid #e2e8f0;border-radius:8px;background:#fff;'
 			})

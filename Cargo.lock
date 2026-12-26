@@ -1293,7 +1293,7 @@ dependencies = [
 
 [[package]]
 name = "rustclash"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1326,6 +1326,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1",
  "sha2",
+ "subtle",
  "tokio",
  "tokio-rustls",
  "url",

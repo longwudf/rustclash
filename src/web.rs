@@ -13,20 +13,20 @@ use rand::RngCore;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-pub async fn run_web_server(listen_addr: SocketAddr, state: Arc<AppState>) -> io::Result<()> {
-    let listener = TcpListener::bind(listen_addr).await?;
+pub async fn run_web_server(listener: TcpListener, state: Arc<AppState>, health: Arc<crate::health::Health>, token: Arc<str>) -> io::Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let st = state.clone();
+        let check = health.clone();
+        let secret = token.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, st).await;
+            let _ = handle_http_conn(stream, st, &check, &secret).await;
         });
     }
 }
@@ -39,11 +39,21 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> io::Result<()> {
+async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>, health: &crate::health::Health, token: &str) -> io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         Ok(Some(r)) => r,
         _ => return Ok(()),
     };
+
+    // Only the liveness probe and the LAN auto-configuration script are public.
+    if !(req.method == "GET" && matches!(req.path.as_str(), "/health" | "/proxy.pac")) {
+        if !crate::auth::same_origin(&req.headers, &req.method) {
+            return write_json(&mut stream, 403, &serde_json::json!({"error": "跨源请求被拒绝"})).await;
+        }
+        if !crate::auth::authorized(req.headers.get("authorization").map(String::as_str), token) {
+            return stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"RustClash\"\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+    }
 
     // Static assets (Web UI)
     if req.method == "GET" {
@@ -71,17 +81,7 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> io::Re
             "/proxy.pac" => {
                 let (lan_ip, port) = {
                     let cfg = state.config.read().unwrap();
-                    let host_hdr = req
-                        .headers
-                        .get("host")
-                        .and_then(|h| h.split(':').next())
-                        .unwrap_or("");
-                    let ip_s = if state.lan_ip.is_unspecified() && !host_hdr.is_empty() {
-                        host_hdr.to_string()
-                    } else {
-                        state.lan_ip.to_string()
-                    };
-                    (ip_s, cfg.mixed.port)
+                    (state.lan_ip.to_string(), cfg.mixed.port)
                 };
                 let pac = format!(
                     "function FindProxyForURL(url, host) {{\n  if (isPlainHostName(host) || shExpMatch(host, \"*.local\") || shExpMatch(host, \"*.lan\") || shExpMatch(host, \"*.cn\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\") || isInNet(host, \"172.16.0.0\", \"255.240.0.0\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || isInNet(host, \"127.0.0.0\", \"255.0.0.0\")) {{\n    return \"DIRECT\";\n  }}\n  return \"PROXY {lan_ip}:{port}; SOCKS5 {lan_ip}:{port}; DIRECT\";\n}}\n"
@@ -105,17 +105,11 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>) -> io::Re
                 return stream.flush().await;
             }
             "/health" => {
-                return write_json(&mut stream, 200, &serde_json::json!({"ok": true})).await;
+                let (status, body) = health.status().await;
+                return write_json(&mut stream, status, &body).await;
             }
             _ => {}
         }
-    }
-
-    // CORS preflight for Clash External Controller dashboards (Yacd / MetaCubeXD / Zashboard)
-    if req.method == "OPTIONS" {
-        let hdr = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        stream.write_all(hdr.as_bytes()).await?;
-        return stream.flush().await;
     }
 
     // Dispatch API (both native /api/* and Clash External Controller compatible endpoints)
@@ -238,10 +232,11 @@ async fn write_json(
         400 => "Bad Request",
         403 => "Forbidden",
         404 => "Not Found",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let hdr = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         body.len()
     );
     stream.write_all(hdr.as_bytes()).await?;
@@ -258,27 +253,6 @@ fn ok_resp(val: serde_json::Value) -> (u16, serde_json::Value) {
 }
 
 async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_json::Value) {
-    // Reject cross-origin mutating requests when Origin header is present & mismatched
-    if req.method != "GET" && req.method != "HEAD" {
-        let host = req.headers.get("host").cloned().unwrap_or_default();
-        let lan_str = state.lan_ip.to_string();
-        if let Some(origin) = req.headers.get("origin") {
-            let ok_origin = origin == &format!("http://{host}")
-                || origin == &format!("https://{host}")
-                || origin.starts_with("http://127.0.0.1")
-                || origin.starts_with("http://localhost")
-                || origin.starts_with("http://192.168.")
-                || origin.starts_with("https://192.168.")
-                || origin.starts_with("http://10.")
-                || origin.starts_with("http://172.")
-                || origin.starts_with(&format!("http://{lan_str}"))
-                || origin.starts_with(&format!("https://{lan_str}"));
-            if !ok_origin {
-                return (403, serde_json::json!({"error": "跨源请求被拒绝"}));
-            }
-        }
-    }
-
     match (req.method.as_str(), req.path.as_str()) {
         // ---- Status & Metrics ----
         ("GET", "/api/status") => build_status_json(state).await,
@@ -1351,7 +1325,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "RustClash 1.0.0",
+            "version": "RustClash 1.0.1",
             "meta": true,
             "premium": true,
         })),
@@ -1498,7 +1472,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.0.0",
+        "version": "1.0.1",
         "engine": "RustClash Pure Rust (OpenWrt Zero-GC)",
         "enabled": cfg.enabled,
         "mode": cfg.mode,
@@ -1591,7 +1565,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.telemetry.get_events(0);
     let md = format!(
-        "# RustClash 脱敏诊断报告 (OpenWrt)\n\n- 版本: 1.0.0 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 系统根证书已加载: {}\n- 最近事件数: {}\n",
+        "# RustClash 脱敏诊断报告 (OpenWrt)\n\n- 版本: 1.0.1 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 代理 {}, 直连 {}, 缓存命中 {}, 失败 {}\n- 系统根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -1618,7 +1592,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.0.0",
+            "version": "1.0.1",
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
             "enabled": cfg.enabled,
