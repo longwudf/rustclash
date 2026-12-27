@@ -103,7 +103,7 @@ function main() {
     "Section: net",
     "Category: Network",
     "Maintainer: longwudf <https://github.com/longwudf/rustclash>",
-    "License: MIT",
+    "License: GPL-3.0-only",
     `Architecture: ${arch}`,
     `Installed-Size: ${installedSize}`,
     "Description: Pure Rust zero-GC transparent proxy and smart routing service for OpenWrt with multi-protocol subscriptions, proxy groups, and per-device routing.",

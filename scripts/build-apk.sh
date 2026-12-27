@@ -114,7 +114,7 @@ SOURCE_DATE_EPOCH=0 $WRAP "$APK_BIN" mkpkg \
   --info "tags:openwrt:section=net" \
   --info "description:Pure Rust zero-GC transparent proxy and smart routing service for OpenWrt" \
   --info "arch:${ARCH}" \
-  --info "license:MIT" \
+  --info "license:GPL-3.0-only" \
   --info "origin:rustclash" \
   --info "url:https://github.com/longwudf/rustclash" \
   --info "maintainer:longwudf <https://github.com/longwudf/rustclash>" \

@@ -8,7 +8,9 @@ mod inbound;
 mod netutil;
 mod outbound;
 mod quic_crypto;
+mod reality;
 mod rules;
+mod shadowtls;
 mod state;
 mod sub;
 mod telemetry;
@@ -185,7 +187,7 @@ async fn async_main() -> std::io::Result<()> {
     std::fs::create_dir_all(&cli.data_dir)?;
 
     let roots_ok = tls::init_roots(&cli.data_dir.to_string_lossy());
-    eprintln!("RustClash v1.0.4 starting (system CA roots loaded: {roots_ok})");
+    eprintln!("RustClash v1.0.5 starting (system CA roots loaded: {roots_ok})");
 
     let state = state::AppState::init(
         cli.lan_ip,

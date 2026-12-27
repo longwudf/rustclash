@@ -284,8 +284,8 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 return err_resp("参数无效");
             };
             let mut cfg = state.config.read().unwrap().clone();
-            if input.enabled && cfg.all_nodes().is_empty() && cfg.mode != RunMode::Direct {
-                return err_resp("请先导入订阅节点后再启用分流");
+            if input.enabled && cfg.enabled_nodes().is_empty() && cfg.mode != RunMode::Direct {
+                return err_resp("请先导入并启用订阅节点后再启用分流");
             }
             cfg.enabled = input.enabled;
             match state.apply_config(cfg, true) {
@@ -337,13 +337,70 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
-            let res = state
+            let fast_res = state
                 .proxies
                 .read()
                 .unwrap()
                 .select_in_group(&input.group, &input.member);
-            if let Err(e) = res {
-                return err_resp(e);
+            if let Err(fast_err) = fast_res {
+                let can_attach = {
+                    let pm = state.proxies.read().unwrap();
+                    let is_select = pm
+                        .groups
+                        .get(&input.group)
+                        .map(|g| g.config.kind == crate::config::GroupKind::Select && g.config.source_id.is_none())
+                        .unwrap_or(false);
+                    let valid_member = if input.member == input.group {
+                        false
+                    } else if pm.outbounds.contains_key(&input.member) {
+                        true
+                    } else if pm.groups.contains_key(&input.member) {
+                        let mut stack = vec![input.member.as_str()];
+                        let mut seen = std::collections::HashSet::new();
+                        let mut cyclic = false;
+                        while let Some(cur) = stack.pop() {
+                            if cur == input.group {
+                                cyclic = true;
+                                break;
+                            }
+                            if !seen.insert(cur) {
+                                continue;
+                            }
+                            if let Some(g) = pm.groups.get(cur) {
+                                for m in &g.members {
+                                    if pm.groups.contains_key(m) {
+                                        stack.push(m.as_str());
+                                    }
+                                }
+                            }
+                        }
+                        !cyclic
+                    } else {
+                        false
+                    };
+                    is_select && valid_member
+                };
+                if !can_attach {
+                    return err_resp(fast_err);
+                }
+                let mut cfg = state.config.read().unwrap().clone();
+                if let Some(g) = cfg.groups.iter_mut().find(|x| x.name == input.group) {
+                    if !g.proxies.iter().any(|p| p == &input.member) {
+                        g.proxies.push(input.member.clone());
+                    }
+                    g.selected = Some(input.member.clone());
+                } else {
+                    return err_resp(fast_err);
+                }
+                if let Err(e) = state.apply_config(cfg, true) {
+                    return err_resp(e);
+                }
+                state.telemetry.log(
+                    "切换",
+                    "策略组",
+                    &format!("{} → {}", input.group, input.member),
+                );
+                return ok_resp(serde_json::json!({"ok": true}));
             }
             let mut cfg = state.config.read().unwrap().clone();
             if let Some(g) = cfg.groups.iter_mut().find(|x| x.name == input.group) {
@@ -655,7 +712,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let (raw, usage) = if !input.content.trim().is_empty() {
                 (input.content.as_bytes().to_vec(), Default::default())
             } else if !input.url.trim().is_empty() {
-                let (eff_url, eff_opts, via) = {
+                let (eff_url, eff_opts, active_proxy) = {
                     let cfg = state.config.read().unwrap();
                     let pm = state.proxies.read().unwrap();
                     let eff_url = crate::sub::apply_github_proxy(&input.url, &cfg.github_proxy);
@@ -663,24 +720,31 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
                         opts.user_agent = cfg.global_ua.clone();
                     }
-                    let via = if opts.via_proxy {
+                    let active_proxy = {
                         let (ob, _) = pm.resolve(&cfg.default_group, "");
-                        if ob.kind() != "direct" { Some(ob) } else { None }
-                    } else {
-                        None
+                        if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
                     };
-                    (eff_url, opts, via)
+                    (eff_url, opts, active_proxy)
                 };
-                match fetch_https(
-                    &eff_url,
-                    &eff_opts,
-                    state.upstream_dns,
-                    via.as_deref(),
-                )
-                .await
-                {
+                let primary = if eff_opts.via_proxy { active_proxy.as_deref() } else { None };
+                match fetch_https(&eff_url, &eff_opts, state.upstream_dns, primary).await {
                     Ok(v) => v,
-                    Err(e) => return err_resp(e),
+                    Err(e) => {
+                        let fallback = if eff_opts.via_proxy { None } else { active_proxy.as_deref() };
+                        if fallback.is_some() || eff_opts.via_proxy {
+                            state.telemetry.log(
+                                "信息",
+                                "订阅拉取",
+                                &format!("首选线路失败（{e}），自动切换备用线路重试"),
+                            );
+                            match fetch_https(&eff_url, &eff_opts, state.upstream_dns, fallback).await {
+                                Ok(v) => v,
+                                Err(_) => return err_resp(e),
+                            }
+                        } else {
+                            return err_resp(e);
+                        }
+                    }
                 }
             } else {
                 return err_resp("请输入 HTTPS 订阅地址或粘贴/上传配置内容");
@@ -690,6 +754,34 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 Ok(b) => b,
                 Err(e) => return err_resp(e),
             };
+            if !bundle.proxy_providers.is_empty() {
+                let (opts, gh_proxy, via) = {
+                    let cfg = state.config.read().unwrap();
+                    let mut opts = input.options.clone();
+                    if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
+                        opts.user_agent = cfg.global_ua.clone();
+                    }
+                    let via = if opts.via_proxy {
+                        let pm = state.proxies.read().unwrap();
+                        let (ob, _) = pm.resolve(&cfg.default_group, "");
+                        if ob.kind() != "direct" { Some(ob) } else { None }
+                    } else {
+                        None
+                    };
+                    (opts, cfg.github_proxy.clone(), via)
+                };
+                crate::sub::expand_proxy_providers(
+                    &mut bundle,
+                    &opts,
+                    &gh_proxy,
+                    state.upstream_dns,
+                    via.as_deref(),
+                )
+                .await;
+                if bundle.nodes.is_empty() {
+                    return err_resp("proxy-providers 拉取后未找到可用节点");
+                }
+            }
             bundle.usage = usage;
             let ticket = random_hex(12);
             let title = if input.title.trim().is_empty() {
@@ -746,6 +838,8 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 exclude_filter: String,
                 #[serde(default)]
                 create_auto_group: bool,
+                #[serde(default = "default_true")]
+                activate: bool,
             }
             fn default_true() -> bool {
                 true
@@ -781,9 +875,12 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
             let src_id_for_auto = src_id.clone();
+            let src_id_for_activate = src_id.clone();
+            let is_first_source = cfg.sources.is_empty();
             cfg.sources.push(SubscriptionSource {
                 id: src_id,
                 title: draft.title.clone(),
+                enabled: true,
                 url: draft.url,
                 interval_hours: input.interval_hours,
                 updated_at: now_ts,
@@ -798,22 +895,20 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 exclude_filter: input.exclude_filter,
             });
             if input.import_groups && !draft.bundle.groups.is_empty() {
-                cfg.groups = draft.bundle.groups;
-                if let Some(first) = cfg.groups.first() {
-                    cfg.default_group = first.name.clone();
-                }
+                cfg.merge_imported_groups(draft.bundle.groups, is_first_source);
             }
-            if input.create_auto_group
-                && !cfg
-                    .groups
-                    .iter()
-                    .any(|g| g.kind == crate::config::GroupKind::UrlTest)
-            {
-                let auto_name = "⚡ 自动选优".to_string();
+            if input.create_auto_group {
+                let base_name = format!("⚡ {} 优选", draft.title);
+                let auto_name = if cfg.groups.iter().any(|g| g.name == base_name) {
+                    format!("{base_name}-{}", &src_id_for_auto[..3.min(src_id_for_auto.len())])
+                } else {
+                    base_name
+                };
                 let auto_group = ProxyGroupConfig {
                     name: auto_name.clone(),
                     kind: crate::config::GroupKind::UrlTest,
                     proxies: Vec::new(),
+                    use_providers: Vec::new(),
                     include_all: false,
                     source_id: Some(src_id_for_auto),
                     filter: None,
@@ -824,6 +919,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     lazy: false,
                     strategy: Default::default(),
                     selected: None,
+                    managed_active_sub: false,
                 };
                 if let Some(first_sel) = cfg
                     .groups
@@ -833,7 +929,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     if !first_sel.proxies.iter().any(|p| p == &auto_name) {
                         first_sel.proxies.insert(0, auto_name.clone());
                     }
-                    first_sel.selected = Some(auto_name.clone());
+                    if !input.activate {
+                        first_sel.selected = Some(auto_name.clone());
+                    }
                 }
                 let insert_pos = usize::from(!cfg.groups.is_empty());
                 cfg.groups.insert(insert_pos, auto_group);
@@ -854,22 +952,185 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             for (h, ip) in draft.bundle.hosts {
                 cfg.dns.hosts.entry(h).or_insert(ip);
             }
+            let auto_to_test = if input.activate || is_first_source {
+                cfg.activate_source(Some(&src_id_for_activate)).ok()
+            } else {
+                None
+            };
             match state.apply_config(cfg, true) {
                 Ok(()) => {
+                    if let Some(auto_name) = auto_to_test {
+                        let st = state.clone();
+                        tokio::spawn(async move {
+                            let _ = st.check_group(&auto_name).await;
+                        });
+                    }
                     state
                         .telemetry
                         .log("切换", "订阅导入", &format!("已导入订阅 {}", draft.title));
-                    ok_resp(serde_json::json!({"ok": true}))
+                    ok_resp(serde_json::json!({"ok": true, "id": src_id_for_activate}))
                 }
                 Err(e) => err_resp(e),
             }
+        }
+        ("POST", "/api/sources/activate") => {
+            #[derive(Deserialize)]
+            struct In {
+                #[serde(default)]
+                id: String,
+            }
+            let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
+                return err_resp("参数无效");
+            };
+            let mut cfg = state.config.read().unwrap().clone();
+            let target = if input.id.trim().is_empty() {
+                None
+            } else {
+                Some(input.id.trim())
+            };
+            let label = match target {
+                Some(tid) => cfg
+                    .sources
+                    .iter()
+                    .find(|s| s.id == tid)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_else(|| tid.to_string()),
+                None => "全部订阅（合并）".to_string(),
+            };
+            let auto_name = match cfg.activate_source(target) {
+                Ok(n) => n,
+                Err(e) => return err_resp(e),
+            };
+            match state.apply_config(cfg, true) {
+                Ok(()) => {
+                    let st = state.clone();
+                    tokio::spawn(async move {
+                        let _ = st.check_group(&auto_name).await;
+                    });
+                    state
+                        .telemetry
+                        .log("切换", "切换订阅", &format!("当前订阅 → {label}"));
+                    ok_resp(serde_json::json!({"ok": true, "active_group": label}))
+                }
+                Err(e) => err_resp(e),
+            }
+        }
+        ("POST", "/api/sources/refresh_all") => {
+            let (jobs, gh_proxy, via) = {
+                let cfg = state.config.read().unwrap();
+                let list: Vec<(String, String, String, crate::config::DownloadOptions)> = cfg
+                    .sources
+                    .iter()
+                    .filter(|s| s.enabled && !s.url.is_empty())
+                    .map(|s| {
+                        let mut opts = s.options.clone();
+                        if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
+                            opts.user_agent = cfg.global_ua.clone();
+                        }
+                        (
+                            s.id.clone(),
+                            s.title.clone(),
+                            crate::sub::apply_github_proxy(&s.url, &cfg.github_proxy),
+                            opts,
+                        )
+                    })
+                    .collect();
+                let via = {
+                    let pm = state.proxies.read().unwrap();
+                    let (ob, _) = pm.resolve(&cfg.default_group, "");
+                    if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
+                };
+                (list, cfg.github_proxy.clone(), via)
+            };
+            let mut updated = 0usize;
+            let mut failed = 0usize;
+            let mut errors: Vec<String> = Vec::new();
+            let mut results: Vec<(String, Vec<crate::config::Node>, crate::config::SubscriptionUsage)> = Vec::new();
+
+            for (id, title, url, opts) in jobs {
+                let primary = if opts.via_proxy { via.as_deref() } else { None };
+                let fetched = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
+                    Ok(v) => Ok(v),
+                    Err(e) => {
+                        let fallback = if opts.via_proxy { None } else { via.as_deref() };
+                        if fallback.is_some() || opts.via_proxy {
+                            fetch_https(&url, &opts, state.upstream_dns, fallback)
+                                .await
+                                .map_err(|_| e)
+                        } else {
+                            Err(e)
+                        }
+                    }
+                };
+                match fetched {
+                    Ok((raw, usage)) => match parse_subscription_content(&raw) {
+                        Ok(mut bundle) => {
+                            if !bundle.proxy_providers.is_empty() {
+                                crate::sub::expand_proxy_providers(
+                                    &mut bundle,
+                                    &opts,
+                                    &gh_proxy,
+                                    state.upstream_dns,
+                                    primary,
+                                )
+                                .await;
+                            }
+                            results.push((id, bundle.nodes, usage));
+                            updated += 1;
+                        }
+                        Err(e) => {
+                            failed += 1;
+                            errors.push(format!("{title}: {e}"));
+                        }
+                    },
+                    Err(e) => {
+                        failed += 1;
+                        errors.push(format!("{title}: {e}"));
+                    }
+                }
+            }
+            if !results.is_empty() {
+                let mut cfg = state.config.read().unwrap().clone();
+                let now_ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                for (id, raw_nodes, usage) in results {
+                    if let Some(src) = cfg.sources.iter_mut().find(|s| s.id == id) {
+                        let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
+                            raw_nodes,
+                            &src.include_filter,
+                            &src.exclude_filter,
+                        );
+                        if !nodes.is_empty() {
+                            for n in &mut nodes {
+                                n.source_id = Some(src.id.clone());
+                            }
+                            src.nodes = nodes;
+                            src.usage = usage;
+                            src.updated_at = now_ts;
+                        }
+                    }
+                }
+                if let Err(e) = state.apply_config(cfg, true) {
+                    return err_resp(e);
+                }
+            }
+            ok_resp(serde_json::json!({
+                "ok": true,
+                "updated": updated,
+                "failed": failed,
+                "errors": errors,
+            }))
         }
         ("POST", "/api/sources/options") => {
             #[derive(Deserialize)]
             struct In {
                 id: String,
                 allow_skip_verify: Option<bool>,
+                enabled: Option<bool>,
                 title: Option<String>,
+                url: Option<String>,
                 interval_hours: Option<u32>,
                 include_filter: Option<String>,
                 exclude_filter: Option<String>,
@@ -879,6 +1140,12 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
+            if let Some(ref u) = input.url {
+                let ut = u.trim();
+                if !ut.is_empty() && (!ut.starts_with("https://") || url::Url::parse(ut).is_err()) {
+                    return err_resp("订阅地址必须是有效的 HTTPS URL");
+                }
+            }
             if let Some(ref p) = input.include_filter {
                 if !p.trim().is_empty() && regex_lite::Regex::new(p.trim()).is_err() {
                     return err_resp("筛选节点正则无效");
@@ -890,9 +1157,16 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 }
             }
             let mut cfg = state.config.read().unwrap().clone();
+            let mut disabled_active = false;
             let Some(src) = cfg.sources.iter_mut().find(|s| s.id == input.id) else {
                 return err_resp("找不到订阅来源");
             };
+            if let Some(en) = input.enabled {
+                src.enabled = en;
+                if !en && cfg.active_source_id.as_deref() == Some(input.id.as_str()) {
+                    disabled_active = true;
+                }
+            }
             if let Some(v) = input.allow_skip_verify {
                 src.allow_skip_verify = v;
             }
@@ -903,6 +1177,12 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 let clean: String = t.trim().chars().take(40).collect();
                 if !clean.is_empty() {
                     src.title = clean;
+                }
+            }
+            if let Some(u) = input.url {
+                let ut = u.trim();
+                if !ut.is_empty() {
+                    src.url = ut.to_string();
                 }
             }
             if let Some(inc) = input.include_filter {
@@ -921,6 +1201,14 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     .filter(|s| !s.is_empty())
                     .take(16)
                     .collect();
+            }
+            if disabled_active {
+                let fallback = cfg
+                    .sources
+                    .iter()
+                    .find(|s| s.enabled)
+                    .map(|s| s.id.clone());
+                let _ = cfg.activate_source(fallback.as_deref());
             }
             match state.apply_config(cfg, true) {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
@@ -1137,22 +1425,43 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 }
                 (eff_url, opts)
             };
-            let via = if opts.via_proxy {
+            let active_proxy = {
                 let cfg = state.config.read().unwrap();
                 let pm = state.proxies.read().unwrap();
                 let (ob, _) = pm.resolve(&cfg.default_group, "");
-                if ob.kind() != "direct" { Some(ob) } else { None }
-            } else {
-                None
+                if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
             };
-            let (raw, usage) = match fetch_https(&url, &opts, state.upstream_dns, via.as_deref()).await {
+            let primary = if opts.via_proxy { active_proxy.as_deref() } else { None };
+            let (raw, usage) = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
                 Ok(v) => v,
-                Err(e) => return err_resp(e),
+                Err(e) => {
+                    let fallback = if opts.via_proxy { None } else { active_proxy.as_deref() };
+                    if fallback.is_some() || opts.via_proxy {
+                        match fetch_https(&url, &opts, state.upstream_dns, fallback).await {
+                            Ok(v) => v,
+                            Err(_) => return err_resp(e),
+                        }
+                    } else {
+                        return err_resp(e);
+                    }
+                }
             };
-            let bundle = match parse_subscription_content(&raw) {
+            let via = if opts.via_proxy { active_proxy } else { None };
+            let mut bundle = match parse_subscription_content(&raw) {
                 Ok(b) => b,
                 Err(e) => return err_resp(e),
             };
+            if !bundle.proxy_providers.is_empty() {
+                let gh_proxy = state.config.read().unwrap().github_proxy.clone();
+                crate::sub::expand_proxy_providers(
+                    &mut bundle,
+                    &opts,
+                    &gh_proxy,
+                    state.upstream_dns,
+                    via.as_deref(),
+                )
+                .await;
+            }
             let mut cfg = state.config.read().unwrap().clone();
             if let Some(src) = cfg.sources.iter_mut().find(|x| x.id == input.id) {
                 let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
@@ -1196,7 +1505,16 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                 return err_resp("参数无效");
             };
             let mut cfg = state.config.read().unwrap().clone();
+            let was_active = cfg.active_source_id.as_deref() == Some(input.id.as_str());
             cfg.sources.retain(|s| s.id != input.id);
+            if was_active {
+                let next_id = cfg
+                    .sources
+                    .iter()
+                    .find(|s| s.enabled)
+                    .map(|s| s.id.clone());
+                let _ = cfg.activate_source(next_id.as_deref());
+            }
             match state.apply_config(cfg, true) {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
                 Err(e) => err_resp(e),
@@ -1423,7 +1741,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
 
         // ---- Clash / Mihomo External Controller Compatible API ----
         ("GET", "/version") => ok_resp(serde_json::json!({
-            "version": "RustClash 1.0.4",
+            "version": "RustClash 1.0.5",
             "meta": true,
             "premium": true,
         })),
@@ -1552,10 +1870,17 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .sources
         .iter()
         .map(|s| {
+            let url_host = url::Url::parse(&s.url)
+                .ok()
+                .and_then(|u| u.host_str().map(|h| h.to_string()))
+                .unwrap_or_default();
             serde_json::json!({
                 "id": s.id,
                 "title": s.title,
+                "enabled": s.enabled,
+                "active": cfg.active_source_id.as_deref() == Some(s.id.as_str()),
                 "has_url": !s.url.is_empty(),
+                "url_host": url_host,
                 "interval_hours": s.interval_hours,
                 "updated_at": s.updated_at,
                 "usage": s.usage,
@@ -1574,6 +1899,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
     let nodes_view: Vec<_> = cfg
         .sources
         .iter()
+        .filter(|s| s.enabled)
         .flat_map(|s| {
             let cfg_ref = &cfg;
             let lats_ref = &lats;
@@ -1604,7 +1930,8 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         .collect();
 
     ok_resp(serde_json::json!({
-        "version": "1.0.4",
+        "version": "1.0.5",
+        "active_source_id": cfg.active_source_id,
         "engine": "RustClash Pure Rust (OpenWrt Zero-GC)",
         "enabled": cfg.enabled,
         "mode": cfg.mode,
@@ -1699,7 +2026,7 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     }
     let events = state.telemetry.get_events(0);
     let md = format!(
-        "# RustClash 脱敏诊断报告 (OpenWrt)\n\n- 版本: 1.0.4 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 虚拟解析 {}, 真实解析 {}, 缓存命中 {}, 失败 {}\n- 系统根证书已加载: {}\n- 最近事件数: {}\n",
+        "# RustClash 脱敏诊断报告 (OpenWrt)\n\n- 版本: 1.0.5 (Pure Rust Static)\n- 档位: {} (槽位上限 {})\n- 运行模式: {} (启用: {})\n- 常驻内存 RSS: {:.2} MiB (峰值 {:.2} MiB)\n- 订阅数: {} · 节点数: {} · 策略组: {} · 自定义规则: {}\n- 协议分布: {:?}\n- 连接统计: 活跃 {}, 累计 {}, 失败 {}, 满槽拒绝 {}, 空闲回收 {}\n- DNS 统计: 虚拟解析 {}, 真实解析 {}, 缓存命中 {}, 失败 {}\n- 系统根证书已加载: {}\n- 最近事件数: {}\n",
         state.profile_name,
         state.slot_capacity,
         cfg.mode.as_str(),
@@ -1726,7 +2053,8 @@ fn build_support_report(state: &Arc<AppState>) -> serde_json::Value {
     serde_json::json!({
         "markdown": md,
         "json": {
-            "version": "1.0.4",
+            "version": "1.0.5",
+        "active_source_id": cfg.active_source_id,
             "profile": state.profile_name,
             "mode": cfg.mode.as_str(),
             "enabled": cfg.enabled,
@@ -2015,7 +2343,12 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
         }
     }
     y.push_str("proxies:\n");
-    for (source, n) in cfg.sources.iter().flat_map(|s| s.nodes.iter().map(move |n| (&s.id, n))) {
+    for (source, n) in cfg
+        .sources
+        .iter()
+        .filter(|s| s.enabled)
+        .flat_map(|s| s.nodes.iter().map(move |n| (&s.id, n)))
+    {
         y.push_str(&format!(
             "  - {{name: {}, type: {}, server: {}, port: {}",
             yaml_esc(pm.node_key(source, &n.name)),
