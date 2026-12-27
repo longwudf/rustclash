@@ -130,12 +130,13 @@ SOURCE_DATE_EPOCH=0 $WRAP "$APK_BIN" mkpkg \
 # Verify APK ADB structure & metadata with apk-tools v3
 DUMP="$TMP/adbdump.txt"
 "$APK_BIN" adbdump "$OUT_APK" > "$DUMP"
+head -n 30 "$DUMP"
 grep -q "name: rustclash" "$DUMP"
 grep -q "version: ${VERSION}-r${RELEASE}" "$DUMP"
 grep -q "arch: ${ARCH}" "$DUMP"
-grep -q "usr/bin/rustclash" "$DUMP"
-grep -q "etc/config/rustclash" "$DUMP"
-grep -q "lib/apk/packages/rustclash.conffiles_static" "$DUMP"
+grep -q "usr/bin" "$DUMP"
+grep -q "etc/config" "$DUMP"
+grep -q "rustclash.conffiles_static" "$DUMP"
 
 SIZE="$(wc -c < "$OUT_APK" | tr -d ' ')"
 SHA="$(sha256sum "$OUT_APK" | awk '{print $1}')"

@@ -1,0 +1,9 @@
+# Keep LF line endings for OpenWrt shell scripts
+*.sh text eol=lf
+openwrt/etc/init.d/* text eol=lf
+
+# Exclude packaging scripts and init/UCI configs from GitHub Linguist language statistics
+scripts/* -linguist-detectable
+scripts/** -linguist-detectable
+openwrt/etc/* -linguist-detectable
+openwrt/etc/** -linguist-detectable

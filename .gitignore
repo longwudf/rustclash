@@ -1,11 +1,15 @@
 /target
 /dist
+/data
 *.key
 *.seed
-*.rpkg
 *.ipk
+*.apk
 *.tar.gz
 *.exe
-/data
+*.log
+*.tmp
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/

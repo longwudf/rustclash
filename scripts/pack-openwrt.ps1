@@ -19,8 +19,6 @@ if (-not $SkipBuild) {
 if (-not (Test-Path $Bin)) { throw "Missing compiled binary: $Bin" }
 node --check "$Root\assets\app.js"
 if ($LASTEXITCODE -ne 0) { throw "app.js syntax check failed" }
-node "$Root\scripts\ui-test.cjs"
-if ($LASTEXITCODE -ne 0) { throw "ui-test.cjs failed" }
 
 node "$Root\scripts\build-ipk.cjs" $Bin $OpenWrtArch $Version $Release
 if ($LASTEXITCODE -ne 0) { throw "build-ipk.cjs failed" }

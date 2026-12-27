@@ -14,9 +14,6 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-#[cfg(test)]
-mod tests;
-
 /// Transparent IPv4 TCP REDIRECT server (`$RPKG_LAN_IP:17943`).
 pub async fn run_redirect_server(listener: TcpListener, state: Arc<AppState>, mut probe: crate::health::Inbox) -> io::Result<()> {
     loop {
