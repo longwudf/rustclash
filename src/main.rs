@@ -92,12 +92,12 @@ fn parse_args() -> CliArgs {
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "--version" => {
-                println!("RustClash v1.0.2 (Pure Rust OpenWrt Edition)");
+                println!("RustClash v{} (Pure Rust OpenWrt Edition)", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             "-h" | "--help" => {
                 println!(
-                    "RustClash v1.0.2 — Pure Rust zero-GC OpenClash engine for OpenWrt\n\
+                    "RustClash v{} — Pure Rust zero-GC transparent proxy & rule engine for OpenWrt\n\
                      Repo: https://github.com/longwudf/rustclash\n\n\
                      Options:\n\
                        --web-addr <IP:PORT>       Web UI & Clash API (default 127.0.0.1:9090)\n\
@@ -107,7 +107,8 @@ fn parse_args() -> CliArgs {
                        --upstream-dns <IP:PORT>   Upstream DNS (default auto from resolv.conf.auto)\n\
                        --data-dir <DIR>           Config/data dir (default /etc/rustclash)\n\
                        --assets-dir <DIR>         Web UI assets dir (default /usr/share/rustclash/assets)\n\
-                       --lan-bridge <IFACE>       LAN bridge for ARP table (default br-lan)"
+                       --lan-bridge <IFACE>       LAN bridge for ARP table (default br-lan)",
+                    env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
             }

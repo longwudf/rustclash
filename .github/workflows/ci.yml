@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+  CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: "-C target-feature=+crt-static -C link-self-contained=yes"
+
+jobs:
+  static:
+    name: 静态检查（前端 · 脚本 · 版本一致性）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+      - name: 检查前端、脚本与 LuCI 菜单语法
+        run: |
+          node --check assets/app.js
+          node --check scripts/build-ipk.cjs
+          node --check openwrt/www/luci-static/resources/view/rustclash/index.js
+          node -e 'JSON.parse(require("fs").readFileSync("openwrt/usr/share/luci/menu.d/luci-app-rustclash.json","utf8"))'
+          sh -n scripts/install.sh
+          sh -n scripts/build-apk.sh
+          sh -n openwrt/etc/init.d/rustclash
+      - name: 版本号与前端元素绑定校验
+        run: node .github/scripts/verify-static.cjs
+
+  test:
+    name: 单元测试（${{ matrix.target }}）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-linux-gnu, x86_64-unknown-linux-musl]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+      - name: 检查锁定依赖
+        run: cargo check --locked --target ${{ matrix.target }}
+      - name: 串行执行全部测试
+        run: cargo test --locked --target ${{ matrix.target }} -- --test-threads=1
+      - name: 并发回归两轮，排查共享状态与竞态
+        run: |
+          for round in 1 2; do
+            echo "并发回归 · 第 $round 轮"
+            cargo test --locked --target ${{ matrix.target }} --quiet
+          done
+
+  apk-tools:
+    name: 编译 OpenWrt apk-tools v3
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: 安装依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y meson ninja-build pkg-config libssl-dev zlib1g-dev fakeroot
+      - name: 编译静态 apk-tools v3.0.8
+        run: |
+          git clone --depth 1 --branch v3.0.8 https://github.com/alpinelinux/apk-tools.git apk-tools
+          cd apk-tools
+          meson setup build \
+            -Ddefault_library=static \
+            -Ddocs=disabled \
+            -Dhelp=disabled \
+            -Dlua=disabled \
+            -Dpython=disabled \
+            -Dtests=disabled \
+            -Dzstd=disabled \
+            -Durl_backend=wget \
+            -Dcrypto_backend=openssl
+          ninja -C build src/apk
+          mkdir -p "$RUNNER_TEMP/apk-host"
+          cp build/src/apk "$RUNNER_TEMP/apk-host/apk"
+          chmod 0755 "$RUNNER_TEMP/apk-host/apk"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: ci-apk-host-bin
+          path: ${{ runner.temp }}/apk-host/apk
+          retention-days: 1
+          if-no-files-found: error
+
+  package:
+    name: 静态构建与 OpenWrt 打包（${{ matrix.arch }}）
+    needs: [static, apk-tools]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64_generic
+            elf_machine: AArch64
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+            elf_machine: Advanced Micro Devices X86-64
+          - target: armv7-unknown-linux-musleabihf
+            arch: arm_cortex-a7_neon-vfpv4
+            elf_machine: ARM
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: build-${{ matrix.target }}
+      - name: 安装 fakeroot
+        run: sudo apt-get update && sudo apt-get install -y fakeroot
+      - uses: actions/download-artifact@v7
+        with:
+          name: ci-apk-host-bin
+          path: ${{ runner.temp }}/apk-host
+      - name: 构建静态 musl 二进制并校检架构
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static -C linker=rust-lld -C link-self-contained=yes"
+        run: |
+          cargo build --locked --release --target ${{ matrix.target }}
+          bin="target/${{ matrix.target }}/release/rustclash"
+          test -x "$bin"
+          file "$bin"
+          readelf -h "$bin" | grep -E "Machine: +${{ matrix.elf_machine }}"
+          readelf -l -d "$bin" > "$RUNNER_TEMP/elf.txt"
+          if grep -E 'INTERP|NEEDED' "$RUNNER_TEMP/elf.txt"; then
+            echo "::error::${{ matrix.arch }} 产物依赖动态加载器或共享库"
+            exit 1
+          fi
+      - name: 演练打包 .ipk · .apk · .tar.gz
+        run: |
+          chmod 0755 "$RUNNER_TEMP/apk-host/apk"
+          VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          node scripts/build-ipk.cjs "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1"
+          sh scripts/build-apk.sh "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1" "$RUNNER_TEMP/apk-host/apk"
+          ls -lh dist/
+
+  live:
+    name: 外网实测（REALITY 指纹 · QUIC/HTTP3，不阻断）
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: test-x86_64-unknown-linux-gnu
+          save-if: false
+      - name: 运行需要公网 TCP/UDP 443 的测试
+        run: cargo test --locked -- --ignored --nocapture
+
+  ci-ok:
+    name: CI 全部通过
+    if: ${{ always() }}
+    needs: [static, test, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: 汇总必需任务结果
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          if echo "$NEEDS" | jq -e 'to_entries | any(.value.result != "success")' > /dev/null; then
+            echo "::error::存在未通过的必需任务"
+            exit 1
+          fi
