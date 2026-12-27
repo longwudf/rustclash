@@ -1,11 +1,11 @@
 [package]
 name = "rustclash"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["longwudf <https://github.com/longwudf>"]
 license = "MIT"
 repository = "https://github.com/longwudf/rustclash"
-description = "RustClash — Pure Rust zero-GC ultra-light OpenClash-compatible proxy & rule engine for OpenWrt"
+description = "RustClash — Pure Rust zero-GC ultra-light transparent proxy & rule engine for OpenWrt"
 
 [dependencies]
 subtle = "2"

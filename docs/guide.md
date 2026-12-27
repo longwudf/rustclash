@@ -15,11 +15,11 @@
 
 ### 方式一：安装 `.ipk` 包（推荐）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.2-1_aarch64_generic.ipk`），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.3-1_aarch64_generic.ipk`），上传到路由器 `/tmp/` 后执行：
 
 ```sh
 opkg update
-opkg install /tmp/rustclash_1.0.2-1_aarch64_generic.ipk
+opkg install /tmp/rustclash_1.0.3-1_aarch64_generic.ipk
 ```
 
 安装完成后会自动启用并启动服务：
@@ -31,7 +31,7 @@ opkg install /tmp/rustclash_1.0.2-1_aarch64_generic.ipk
 压缩包中的脚本依赖 OpenWrt 的目录结构和服务管理工具。请在解压前核对校验值。
 
 ```sh
-tar -xzf rustclash-1.0.2-linux-aarch64_generic.tar.gz
+tar -xzf rustclash-1.0.3-linux-aarch64_generic.tar.gz
 cd rustclash && ./install.sh
 ```
 
@@ -101,4 +101,8 @@ config rustclash 'config'
 
 「本次运行」从启用分流开始计时。暂停后停止计时，重新启用从零开始。刷新页面、切换预设和重新加载配置不会重置计时。后台管理进程在暂停期间仍然运行。
 
-使用 Fake-IP 时，暂停期间仍返回真实地址。对恢复后应走代理的域名，插件将暂停期间发给客户端的地址记录 TTL 限制在 1 秒以内。恢复后继续使用已有的 Fake-IP 映射。客户端自有缓存、私人 DNS 和已有长连接可能延后实际切换。
+使用 Fake-IP 时，暂停期间仍返回真实地址。对恢复后应走代理的域名，插件将暂停期间发给客户端的地址记录 TTL 限制在 1 秒以内。切换到直连模式时，按规则需要代理的域名仍保留 Fake-IP 映射并直接连接目标，切换模式或策略组出口时仅断开出口实际发生变化的 TCP 连接，国内与直连长连接保持不断流。
+
+## 自动选优与故障切换
+
+可在 **控制面板 → 策略组与节点** 中点击「⚡ 新建自动选优」或在导入订阅时勾选自动生成，按「所有订阅 / 指定订阅 / 手选节点池」创建 `url-test` 自动选优或 `fallback` 故障切换组。支持不限节点数 4 并发测速队列、阈值防抖、故障即刻切换、保存后自动加入主策略组并立即触发首轮测速。

@@ -17,7 +17,7 @@ if (html.includes("/api/v1/rpkg-sdk/")) {
   throw new Error("OpenWrt standalone UI must not reference ZTEPlus rpkg-sdk assets");
 }
 
-const dynamicIds = new Set(["impGroups", "impRules", "impSkipVerify", "btnCommitSub"]);
+const dynamicIds = new Set(["impGroups", "impAutoGroup", "impRules", "impSkipVerify", "btnCommitSub"]);
 const missing = [];
 for (const m of js.matchAll(/\$\("([A-Za-z0-9_-]+)"\)/g)) {
   const id = m[1];
