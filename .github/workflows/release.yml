@@ -31,13 +31,10 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y meson ninja-build pkg-config libssl-dev zlib1g-dev fakeroot
-      - name: Build OpenWrt-pinned apk-tools v3 (zlib only, zstd disabled)
+      - name: Build OpenWrt-compatible apk-tools v3 (zlib only, zstd disabled)
         run: |
-          git init apk-tools
+          git clone --depth 1 --branch v3.0.8 https://github.com/alpinelinux/apk-tools.git apk-tools
           cd apk-tools
-          git remote add origin https://gitlab.alpinelinux.org/alpine/apk-tools.git
-          git fetch --depth 1 origin ad83904cb7ce27acf3e132846026e6d148f32727
-          git checkout FETCH_HEAD
           meson setup build \
             -Ddefault_library=static \
             -Ddocs=disabled \
