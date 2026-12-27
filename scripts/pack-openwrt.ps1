@@ -2,7 +2,7 @@ param(
     [switch]$SkipBuild,
     [string]$Target = "aarch64-unknown-linux-musl",
     [string]$OpenWrtArch = "aarch64_generic",
-    [string]$Version = "1.0.3",
+    [string]$Version = "1.0.4",
     [string]$Release = "1"
 )
 $ErrorActionPreference = "Stop"

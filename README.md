@@ -22,7 +22,7 @@
 | **无感切换 · 精准断连** | 支持 Fake-IP 与短 TTL 策略，直连/规则/全局模式切换或自动换线时仅断开出口变化的连接，国内视频与直连长连接零中断 |
 | **智能选优 · 自动容灾** | 支持按「手选节点池 / 指定订阅 / 所有订阅」创建 `url-test` 自动选优与 `fallback` 故障切换组，并发测速、阈值防抖、故障即刻切换 |
 | **精细分流 · 设备可控** | 兼容 Clash YAML / sing-box JSON / Base64 订阅；支持按 MAC / IP 单独指定设备走直连、代理或拦截，实时检索生效规则与活动连接 |
-| **原生集成 · 安全可控** | 提供 `aarch64_generic` / `x86_64` / `arm_cortex-a7_neon-vfpv4` `.ipk` 与 `.tar.gz`，深度接入 LuCI 与 UCI，默认开启管理认证与端口就绪守护 |
+| **原生集成 · 安全可控** | 提供 `aarch64_generic` / `x86_64` / `arm_cortex-a7_neon-vfpv4` 的 `.apk`（OpenWrt APK v3）、`.ipk`（opkg）与 `.tar.gz`，深度接入 LuCI 与 UCI，默认开启管理认证与端口就绪守护 |
 
 ![RustClash 运行状态，展示当前出口、订阅用量和流量曲线](docs/media/overview.png)
 
@@ -53,6 +53,6 @@
 ## 适用环境与快速安装
 
 - 支持 OpenWrt `aarch64_generic`、`x86_64` 与 `arm_cortex-a7_neon-vfpv4` 架构，透明转发覆盖指定 IPv4 网段的 TCP 流量。
-- 前往 [Releases](https://github.com/longwudf/rustclash/releases/latest) 下载对应架构的 `.ipk` 或 `.tar.gz`，按 [安装与使用指南](docs/guide.md) 即可一键部署并在 LuCI（**服务 → RustClash**）或独立面板中管理。
+- 前往 [Releases](https://github.com/longwudf/rustclash/releases/latest) 下载对应架构的 `.apk`（新版 OpenWrt `apk` 固件）、`.ipk`（`opkg` 固件）或 `.tar.gz`，按 [安装与使用指南](docs/guide.md) 即可一键部署并在 LuCI（**服务 → RustClash**）或独立面板中管理。
 
 [安装与使用指南](docs/guide.md) · [ZTEPlus 插件 ZTEClash](https://github.com/longwudf/zteplus-plugin-zteclash) · [MIT 许可证](LICENSE)

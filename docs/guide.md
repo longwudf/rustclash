@@ -11,27 +11,35 @@
 - OpenWrt 服务默认只在 LAN IPv4 的 9090 端口提供管理界面。首次启动后通过 SSH 执行 `cat /etc/rustclash/admin.token` 获取随机密码，用户名为 `admin`。升级会保留此文件。已有非空 `controller_secret` 时优先使用该值，两者都要求 16–256 个非空格可打印 ASCII 字符。变更后请重启服务。
 - 独立运行时默认绑定 127.0.0.1。HTTP 无传输加密，请仅在可信网络使用，远程访问请使用加密隧道。API 使用 `Authorization: Bearer <密码>`。仅健康检查和 PAC 脚本允许匿名读取。第三方跨域面板需要同源代理。
 - 服务在必需端口就绪后才接管网络。启动失败或子进程退出时，守护脚本会尝试移除重定向和 DNS 配置。接管及恢复会重启 dnsmasq，期间可能短暂影响解析。若已有其他 DNS 或防火墙插件，请先核对端口和配置。
-- 下列 IPK 适用于使用 opkg 的系统，使用 apk 的固件请勿直接安装 IPK。
+- 使用 `apk` 的新版 OpenWrt（25.12 / Snapshot 等）请下载 `.apk` 包；使用 `opkg` 的 OpenWrt（24.10 及更早版本）请下载 `.ipk` 包，两者请勿混装。
 
-### 方式一：安装 `.ipk` 包（推荐）
+### 方式一：安装 `.apk` 包（OpenWrt APK 固件）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.3-1_aarch64_generic.ipk`），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.apk`（如 `rustclash_1.0.4-r1_aarch64_generic.apk`，可用 `apk --print-arch` 确认架构），上传到路由器 `/tmp/` 后执行：
+
+```sh
+apk add --allow-untrusted /tmp/rustclash_1.0.4-r1_aarch64_generic.apk
+```
+
+### 方式二：安装 `.ipk` 包（OpenWrt opkg 固件）
+
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.4-1_aarch64_generic.ipk`，可用 `opkg print-architecture` 确认架构），上传到路由器 `/tmp/` 后执行：
 
 ```sh
 opkg update
-opkg install /tmp/rustclash_1.0.3-1_aarch64_generic.ipk
+opkg install /tmp/rustclash_1.0.4-1_aarch64_generic.ipk
 ```
 
 安装完成后会自动启用并启动服务：
 - **LuCI 后台**：登录 OpenWrt LuCI → **服务 → RustClash**
 - **独立面板**：浏览器打开 `http://<路由器IP>:9090/`
 
-### 方式二：使用压缩包安装
+### 方式三：使用压缩包安装
 
 压缩包中的脚本依赖 OpenWrt 的目录结构和服务管理工具。请在解压前核对校验值。
 
 ```sh
-tar -xzf rustclash-1.0.3-linux-aarch64_generic.tar.gz
+tar -xzf rustclash-1.0.4-linux-aarch64_generic.tar.gz
 cd rustclash && ./install.sh
 ```
 
@@ -82,7 +90,7 @@ config rustclash 'config'
 .\scripts\pack-openwrt.ps1
 ```
 
-推送 `v*` 标签至 GitHub 后，`.github/workflows/release.yml` 将自动构建 `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 多架构 `.ipk` 与 `.tar.gz` 并发布至 GitHub Releases。
+推送 `v*` 标签至 GitHub 后，`.github/workflows/release.yml` 将自动构建 `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 多架构 `.apk`、`.ipk` 与 `.tar.gz` 并发布至 GitHub Releases。
 
 ## 首页分流选择
 

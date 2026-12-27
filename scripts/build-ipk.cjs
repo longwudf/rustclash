@@ -54,7 +54,7 @@ function main() {
   const args = process.argv.slice(2);
   const binPath = args[0];
   const arch = args[1] || "aarch64_generic";
-  const version = args[2] || "1.0.2";
+  const version = args[2] || "1.0.4";
   const release = args[3] || "1";
   if (!binPath || !fs.existsSync(binPath)) {
     throw new Error("Usage: node scripts/build-ipk.cjs <binary-path> [openwrt-arch] [version] [release]");
@@ -106,7 +106,7 @@ function main() {
     "License: MIT",
     `Architecture: ${arch}`,
     `Installed-Size: ${installedSize}`,
-    "Description: Pure Rust zero-GC transparent proxy and smart routing engine for OpenWrt with multi-protocol subscriptions, proxy groups, per-device bypass, and OpenClash-style Web UI.",
+    "Description: Pure Rust zero-GC transparent proxy and smart routing service for OpenWrt with multi-protocol subscriptions, proxy groups, and per-device routing.",
     "",
   ].join("\n");
 
