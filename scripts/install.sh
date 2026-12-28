@@ -9,6 +9,7 @@ echo "Installing RustClash from $DIR ..."
 mkdir -p /usr/bin /etc/init.d /etc/config /etc/rustclash \
   /usr/share/rustclash/assets \
   /usr/share/luci/menu.d \
+  /usr/share/rpcd/acl.d \
   /www/luci-static/resources/view/rustclash
 
 if [ -x /etc/init.d/rustclash ]; then /etc/init.d/rustclash stop; fi
@@ -25,8 +26,10 @@ fi
 
 cp -rf "$DIR/usr/share/rustclash/assets/." /usr/share/rustclash/assets/
 cp -f "$DIR/usr/share/luci/menu.d/luci-app-rustclash.json" /usr/share/luci/menu.d/luci-app-rustclash.json
+cp -f "$DIR/usr/share/rpcd/acl.d/luci-app-rustclash.json" /usr/share/rpcd/acl.d/luci-app-rustclash.json
 cp -f "$DIR/www/luci-static/resources/view/rustclash/index.js" /www/luci-static/resources/view/rustclash/index.js
 
+[ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload || echo "RustClash: reload rpcd and log in again" >&2
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 /etc/init.d/rustclash enable
 /etc/init.d/rustclash restart

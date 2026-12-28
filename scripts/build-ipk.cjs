@@ -75,6 +75,11 @@ function main() {
       data: readLf(path.join(root, "openwrt/usr/share/luci/menu.d/luci-app-rustclash.json")),
     },
     {
+      name: "./usr/share/rpcd/acl.d/luci-app-rustclash.json",
+      mode: 0o644,
+      data: readLf(path.join(root, "openwrt/usr/share/rpcd/acl.d/luci-app-rustclash.json")),
+    },
+    {
       name: "./www/luci-static/resources/view/rustclash/index.js",
       mode: 0o644,
       data: readLf(path.join(root, "openwrt/www/luci-static/resources/view/rustclash/index.js")),
@@ -118,6 +123,7 @@ function main() {
     "  /etc/init.d/rustclash enable >/dev/null 2>&1 || true",
     "  /etc/init.d/rustclash restart || exit 1",
     "  echo \"RustClash: use admin and the password in /etc/rustclash/admin.token on a trusted LAN.\"",
+    "  [ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload || echo \"RustClash: reload rpcd and log in again\" >&2",
     "  rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true",
     "}",
     "exit 0",

@@ -28,6 +28,7 @@ mkdir -p \
   "$ROOTFS/etc/init.d" \
   "$ROOTFS/etc/config" \
   "$ROOTFS/usr/share/luci/menu.d" \
+  "$ROOTFS/usr/share/rpcd/acl.d" \
   "$ROOTFS/www/luci-static/resources/view/rustclash" \
   "$ROOTFS/usr/share/rustclash/assets" \
   "$ROOTFS/lib/apk/packages" \
@@ -44,6 +45,7 @@ chmod 0755 "$ROOTFS/usr/bin/rustclash"
 copy_lf "$ROOT/openwrt/etc/init.d/rustclash" "$ROOTFS/etc/init.d/rustclash" 0755
 copy_lf "$ROOT/openwrt/etc/config/rustclash" "$ROOTFS/etc/config/rustclash" 0644
 copy_lf "$ROOT/openwrt/usr/share/luci/menu.d/luci-app-rustclash.json" "$ROOTFS/usr/share/luci/menu.d/luci-app-rustclash.json" 0644
+copy_lf "$ROOT/openwrt/usr/share/rpcd/acl.d/luci-app-rustclash.json" "$ROOTFS/usr/share/rpcd/acl.d/luci-app-rustclash.json" 0644
 copy_lf "$ROOT/openwrt/www/luci-static/resources/view/rustclash/index.js" "$ROOTFS/www/luci-static/resources/view/rustclash/index.js" 0644
 
 for f in "$ROOT"/assets/*; do
@@ -72,6 +74,7 @@ chmod +x /usr/bin/rustclash /etc/init.d/rustclash
 /etc/init.d/rustclash enable >/dev/null 2>&1 || true
 /etc/init.d/rustclash restart || exit 1
 echo "RustClash: use admin and the password in /etc/rustclash/admin.token on a trusted LAN."
+[ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload || echo "RustClash: reload rpcd and log in again" >&2
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 exit 0
 EOF
@@ -85,6 +88,7 @@ chmod +x /usr/bin/rustclash /etc/init.d/rustclash
 /etc/init.d/rustclash enable >/dev/null 2>&1 || true
 /etc/init.d/rustclash restart || exit 1
 echo "RustClash: upgraded; keeping existing /etc/rustclash/admin.token and config."
+[ ! -x /etc/init.d/rpcd ] || /etc/init.d/rpcd reload || echo "RustClash: reload rpcd and log in again" >&2
 rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* 2>/dev/null || true
 exit 0
 EOF
@@ -136,6 +140,7 @@ grep -q "version: ${VERSION}-r${RELEASE}" "$DUMP"
 grep -q "arch: ${ARCH}" "$DUMP"
 grep -q "usr/bin" "$DUMP"
 grep -q "etc/config" "$DUMP"
+grep -q "usr/share/rpcd/acl.d" "$DUMP"
 grep -q "rustclash.conffiles_static" "$DUMP"
 
 SIZE="$(wc -c < "$OUT_APK" | tr -d ' ')"

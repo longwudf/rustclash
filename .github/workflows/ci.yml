@@ -38,6 +38,7 @@ jobs:
           node --check scripts/build-ipk.cjs
           node --check openwrt/www/luci-static/resources/view/rustclash/index.js
           node -e 'JSON.parse(require("fs").readFileSync("openwrt/usr/share/luci/menu.d/luci-app-rustclash.json","utf8"))'
+          node -e 'JSON.parse(require("fs").readFileSync("openwrt/usr/share/rpcd/acl.d/luci-app-rustclash.json","utf8"))'
           sh -n scripts/install.sh
           sh -n scripts/build-apk.sh
           sh -n openwrt/etc/init.d/rustclash

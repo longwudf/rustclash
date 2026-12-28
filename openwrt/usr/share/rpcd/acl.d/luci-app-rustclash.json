@@ -1,0 +1,14 @@
+{
+  "luci-app-rustclash": {
+    "description": "Read RustClash settings and network status",
+    "read": {
+      "uci": [ "rustclash" ],
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/etc/init.d/rustclash check_network": [ "exec" ] }
+    },
+    "write": {
+      "ubus": { "file": [ "exec" ] },
+      "file": { "/etc/init.d/rustclash luci_ticket": [ "exec" ] }
+    }
+  }
+}
