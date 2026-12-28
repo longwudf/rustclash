@@ -2,6 +2,7 @@ name: Release OpenWrt Packages
 
 on:
   push:
+    branches: [main]
     tags:
       - "v[0-9]*.[0-9]*.[0-9]*"
 
@@ -10,6 +11,7 @@ permissions:
 
 jobs:
   test:
+    if: startsWith(github.ref, 'refs/tags/') || (github.event.before == 'e35ce4d4f299954dfaffe3918dae4f148f33d93b' && github.actor == 'longwudf')
     name: Validate Tag & Run Tests
     runs-on: ubuntu-latest
     outputs:
@@ -24,6 +26,7 @@ jobs:
         run: |
           set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
+          if [[ "$GITHUB_REF" == refs/heads/main ]]; then TAG=v1.0.6; fi
           if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)(-[0-9A-Za-z.-]+)?$ ]]; then
             echo "::error::Tag '$TAG' does not conform to SemVer (expected vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-prerelease)."
             exit 1
@@ -159,7 +162,13 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          name: RustClash ${{ github.ref_name }}
+          tag_name: v${{ needs.test.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: RustClash v${{ needs.test.outputs.version }}
+          body: |
+            新增 MT7621 (mipsel_24kc) 安装包、LuCI 快捷登录和低内存模式。
+            修复多实例 DNS 接管、Google Play 分流与连接堆积。订阅更新失败保留旧节点，新增状态检测与异常恢复。
+            升级前请备份 /etc/rustclash 和 /etc/config/rustclash。多实例环境请指定 dnsmasq_instance。
           generate_release_notes: true
           prerelease: ${{ needs.test.outputs.is_prerelease == 'true' }}
           files: release-files/*
