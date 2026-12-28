@@ -19,6 +19,10 @@
             body: JSON.stringify(body),
           }
         : { method: "GET" };
+    if (typeof rcSession === "string") {
+      opts.headers = { ...opts.headers, Authorization: "Bearer " + rcSession };
+      opts.credentials = "omit";
+    }
     const resp = await fetch(url, { ...opts, cache: "no-store" });
     const text = await resp.text();
     let data = {};
@@ -272,7 +276,7 @@
 
     paintControls();
     renderCoreUptime();
-    $("coreStatus").textContent = state.enabled ? "运行中" : "未运行";
+    $("coreStatus").textContent = (state.enabled ? "分流已启用" : "分流已暂停") + (state.low_memory ? " · 低内存" : "");
     $("coreStatus").className = "oc-state " + (state.enabled ? "on" : "off");
 
     $("ovNodeCnt").textContent = `${(state.nodes || []).length} 节点`;
@@ -1262,7 +1266,7 @@
     try {
       if (!sid) {
         const r = await api("sources/refresh_all", {});
-        toast(`全部订阅更新完成：成功 ${r.updated}${r.failed ? `，失败 ${r.failed}` : ""}`);
+        toast([`成功 ${r.updated}，失败 ${r.failed}`, ...(r.errors || [])].join("；"), r.failed ? "err" : "ok");
       } else {
         await api("sources/refresh", { id: sid });
         toast("当前订阅已更新");
@@ -1371,6 +1375,17 @@
         }
         await loadStatus();
       } catch (err) { toast(err.message, "err"); await loadStatus(); }
+    };
+    $("btnRuntimeCheck").onclick = async () => {
+      const button = $("btnRuntimeCheck"), result = $("runtimeResult");
+      button.disabled = true;
+      result.textContent = "检测中…";
+      try {
+        const r = await api("diagnose", {});
+        result.textContent = (r.direct ? "直连" : "代理出口") +
+          (r.proxy_ok ? "可达 · " + r.proxy_ms + " ms" : "不可达 · " + r.proxy_error);
+      } catch (err) { result.textContent = err.message; }
+      finally { button.disabled = false; }
     };
     $("btnOvProbeExit").onclick = async () => {
       if (!state) return;
@@ -1797,7 +1812,7 @@
       try {
         const r = await api("sources/refresh_all", {});
         const msg = `更新完成：成功 ${r.updated}` + (r.failed ? `，失败 ${r.failed}` : "");
-        toast(msg, r.failed ? "err" : "ok");
+        toast([msg, ...(r.errors || [])].join("；"), r.failed ? "err" : "ok");
         await loadStatus();
       } catch (err) { toast(err.message, "err"); }
       finally { b.disabled = false; b.textContent = "全部更新"; }
@@ -1901,9 +1916,15 @@
 
     // Config Manage
     $("btnCfgLoad").onclick = loadRawConfig;
-    $("btnCfgExportYaml").onclick = () => {
+    $("btnCfgExportYaml").onclick = async () => {
       const a = document.createElement("a");
       a.href = "./api/config/export.yaml";
+      if (typeof rcSession === "string") {
+        const res = await fetch(a.href, { credentials: "omit", headers: { Authorization: "Bearer " + rcSession } });
+        if (!res.ok) return toast("导出失败，请从 LuCI 重新进入", "err");
+        a.href = URL.createObjectURL(await res.blob());
+        setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+      }
       a.download = "rustclash-config.yaml";
       a.click();
     };

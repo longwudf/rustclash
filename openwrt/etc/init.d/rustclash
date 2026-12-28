@@ -74,21 +74,122 @@ cleanup_firewall() {
 	fi
 }
 
+# Use the actual dnsmasq instance. Do not guess when instances overlap.
+RUN_DIR=/var/run/rustclash
+dnsmasq_dir() {
+	local instance cfg dir candidates="" count=0
+	instance="$(uci -q get rustclash.config.dnsmasq_instance || true)"
+	case "$instance" in *[!a-zA-Z0-9_-]*) return 1;; esac
+	for cfg in /var/etc/dnsmasq.conf.* /var/etc/dnsmasq.conf; do
+		[ -f "$cfg" ] || continue
+		[ -z "$instance" ] || [ "$cfg" = "/var/etc/dnsmasq.conf.$instance" ] || continue
+		dir="$(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' "$cfg" | head -n 1)"
+		[ -n "$dir" ] || continue
+		candidates="$cfg"
+		count=$((count+1))
+	done
+	if [ "$count" -eq 1 ]; then
+		dir="$(sed -n 's/^conf-dir=\([^,]*\).*/\1/p' "$candidates" | head -n 1)"
+		if grep -Eq '^server=[^/]|^server=/#/|^all-servers' "$candidates"; then
+			echo "RustClash: explicit global upstream in $candidates; use a resolv file for fallback DNS" >&2
+			return 1
+		fi
+	elif [ "$count" -gt 1 ] || [ -n "$instance" ]; then
+		echo "RustClash: select a running dnsmasq_instance" >&2
+		return 1
+	else
+		dir="$(uci -q get 'dhcp.@dnsmasq[0].confdir' || true)"
+		dir="${dir%%,*}"
+		[ -n "$dir" ] || dir=/tmp/dnsmasq.d
+	fi
+	case "$dir" in /*) ;; *) return 1;; esac
+	[ -d "$dir" ] || { [ "$dir" = /tmp/dnsmasq.d ] && mkdir -p "$dir"; } || return 1
+	printf '%s\n' "$dir"
+}
+
+wait_dnsmasq() {
+	local i=0
+	while [ "$i" -lt 10 ]; do
+		if pidof dnsmasq >/dev/null && nslookup localhost 127.0.0.1 >/dev/null 2>&1; then return 0; fi
+		i=$((i+1))
+		sleep 1
+	done
+	return 1
+}
+
 setup_dnsmasq() {
-	local dns_port="$1"
-	mkdir -p /tmp/dnsmasq.d || return 1
-	cat > /tmp/dnsmasq.d/rustclash.conf <<EOF || return 1
-no-resolv
-server=127.0.0.1#${dns_port}
-EOF
-	/etc/init.d/dnsmasq restart
+	local dns_port="$1" dir file
+	dir="$(dnsmasq_dir)" || { echo conflict > "$RUN_DIR/dns-error"; return 1; }
+	rm -f "$RUN_DIR/dns-error"
+	file="$dir/rustclash.conf"
+	[ ! -e "$file" ] && [ ! -L "$file" ] || { echo conflict > "$RUN_DIR/dns-error"; return 1; }
+	printf '%s\n' "$file" > "$RUN_DIR/dns-path" || return 1
+	( set -C; printf '# Managed by RustClash\nno-resolv\nserver=127.0.0.1#%s\n' "$dns_port" > "$file" ) || return 1
+	dnsmasq --test -C "$file" || return 1
+	/etc/init.d/dnsmasq restart && wait_dnsmasq && [ -f "$file" ]
 }
 
 cleanup_dnsmasq() {
-	if [ -f /tmp/dnsmasq.d/rustclash.conf ]; then
-		rm -f /tmp/dnsmasq.d/rustclash.conf
-		/etc/init.d/dnsmasq restart
+	local file
+	[ -f "$RUN_DIR/dns-path" ] || return 0
+	read -r file < "$RUN_DIR/dns-path" || return 1
+	case "$file" in /*/rustclash.conf) ;; *) return 1;; esac
+	if [ -f "$file" ]; then
+		grep -qx '# Managed by RustClash' "$file" || return 1
+		rm -f "$file" || return 1
 	fi
+	/etc/init.d/dnsmasq restart && wait_dnsmasq && rm -f "$RUN_DIR/dns-path"
+}
+
+firewall_active() {
+	if command -v nft >/dev/null 2>&1; then
+		nft list chain $NFT_TABLE prerouting 2>/dev/null | grep -q 'redirect to'
+	else
+		iptables -t nat -S RUSTCLASH 2>/dev/null | grep -q REDIRECT
+	fi
+}
+
+restore_network() {
+	cleanup_firewall "$1"
+	if ! cleanup_dnsmasq || firewall_active; then
+		logger -t rustclash "Network recovery incomplete; verify dnsmasq and redirect rules"
+		return 1
+	fi
+	logger -t rustclash "Redirect removed and DNS cleanup complete"
+}
+
+# These actions are only available through rc.common (root / authorized rpcd).
+if type extra_command >/dev/null 2>&1; then
+	extra_command "luci_ticket" "Issue one short-lived LuCI sign-in ticket"
+	extra_command "check_network" "Check core, dnsmasq and transparent redirect"
+fi
+
+luci_ticket() {
+	[ -d "$RUN_DIR" ] && pidof rustclash >/dev/null || return 1
+	umask 077
+	local ticket
+	read -r ticket < /proc/sys/kernel/random/uuid || return 1
+	printf '%s\n' "$ticket" > "$RUN_DIR/ticket.$$" &&
+		mv "$RUN_DIR/ticket.$$" "$RUN_DIR/luci.ticket" &&
+		printf '%s\n' "$ticket"
+}
+
+check_network() {
+	local file dns=off fw=off core=down
+	pidof rustclash >/dev/null && core=running
+	[ ! -f "$RUN_DIR/dns-error" ] || dns=conflict
+	if [ -s "$RUN_DIR/dns-path" ]; then
+		dns=failed
+		read -r file < "$RUN_DIR/dns-path"
+		if [ -f "$file" ] && grep -qx '# Managed by RustClash' "$file" && pidof dnsmasq >/dev/null; then
+			dns=configured
+			if nslookup www.google.com 127.0.0.1 2>/dev/null | grep -Eq 'Address( [0-9]+)?: +198\.18\.'; then
+				dns=mapped
+			fi
+		fi
+	fi
+	firewall_active && fw=installed
+	printf '{"core":"%s","dns":"%s","redirect":"%s"}\n' "$core" "$dns" "$fw"
 }
 
 # Run under procd as one foreground service. The supervised child only writes
@@ -102,8 +203,7 @@ supervise() {
 	rm -f "$RUSTCLASH_READY_FILE"
 	finish_service() {
 		trap '' TERM INT HUP
-		cleanup_dnsmasq
-		cleanup_firewall "$bridge"
+		restore_network "$bridge"
 		rm -f "$RUSTCLASH_READY_FILE"
 		if [ -n "$child" ]; then
 			kill "$child" 2>/dev/null || true
@@ -112,8 +212,7 @@ supervise() {
 	}
 	trap 'exit 0' TERM INT HUP
 	trap finish_service EXIT
-	cleanup_dnsmasq
-	cleanup_firewall "$bridge"
+	restore_network "$bridge" || return 1
 	"$@" &
 	child=$!
 	while [ "$(cat "$RUSTCLASH_READY_FILE" 2>/dev/null)" != "$child" ]; do
@@ -124,10 +223,12 @@ supervise() {
 	done
 	kill -0 "$child" 2>/dev/null || return 1
 	if [ "$transparent" = 1 ]; then
-		setup_firewall "$redir_port" "$bridge" "$hijack" || return 1
+		setup_firewall "$redir_port" "$bridge" "$hijack" && firewall_active || return 1
 	fi
 	if [ "$hijack" = 1 ]; then
 		setup_dnsmasq "$dns_port" || return 1
+	else
+		rm -f "$RUN_DIR/dns-error"
 	fi
 	wait "$child"
 	status=$?
@@ -162,8 +263,8 @@ start_service() {
 		case "$port" in ""|*[!0-9]*) return 1;; esac
 		[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || return 1
 	done
-	mkdir -p "$DATA_DIR" || return 1
-	chmod 700 "$DATA_DIR" || return 1
+	mkdir -p "$RUN_DIR" "$DATA_DIR" || return 1
+	chmod 700 "$RUN_DIR" "$DATA_DIR" || return 1
 
 	procd_open_instance rustclash
 	procd_set_param command /bin/sh /etc/init.d/rustclash --supervise \
@@ -176,16 +277,22 @@ start_service() {
 		--assets-dir "$ASSETS_DIR" \
 		--lan-bridge "$lan_bridge"
 	[ -n "$upstream_dns" ] && procd_append_param command --upstream-dns "$upstream_dns"
+	local low_memory
+	config_get low_memory config low_memory auto
+	case "$low_memory" in
+		0|1) procd_set_param env "RUSTCLASH_LOW_MEMORY=$low_memory";;
+	esac
 	procd_set_param respawn 3600 5 5
-	procd_set_param term_timeout 15
+	procd_set_param term_timeout 30
 	procd_set_param stdout 1
 	procd_set_param stderr 1
 	procd_close_instance
 }
 
 stop_service() {
-	cleanup_firewall
-	cleanup_dnsmasq
+	rm -f "$RUN_DIR/luci.ticket"
+	# Supervisor owns cleanup. Recover stale state if it is already gone.
+	if ! pidof rustclash >/dev/null; then restore_network ""; fi
 }
 
 reload_service() {

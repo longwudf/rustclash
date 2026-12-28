@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 
-const MAX_EVENTS: usize = 500;
-const MAX_HISTORY: usize = 150;
+fn max_events() -> usize { if crate::netutil::low_memory() { 120 } else { 500 } }
+fn max_history() -> usize { if crate::netutil::low_memory() { 60 } else { 150 } }
 const IDLE_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Serialize)]
@@ -96,9 +96,9 @@ impl Telemetry {
             idle_closed: AtomicU64::new(0),
             next_flow_id: AtomicU64::new(1),
             next_event_id: AtomicU64::new(1),
-            history: Mutex::new((Instant::now(), 0, 0, VecDeque::with_capacity(MAX_HISTORY))),
+            history: Mutex::new((Instant::now(), 0, 0, VecDeque::with_capacity(max_history()))),
             flows: Mutex::new(HashMap::new()),
-            events: Mutex::new(VecDeque::with_capacity(MAX_EVENTS)),
+            events: Mutex::new(VecDeque::with_capacity(max_events())),
             detail_until: Mutex::new(None),
         }
     }
@@ -245,7 +245,7 @@ impl Telemetry {
             if secs >= 0.5 {
                 let du = ((up.saturating_sub(h.1)) as f64 / secs) as u64;
                 let dd = ((down.saturating_sub(h.2)) as f64 / secs) as u64;
-                if h.3.len() >= MAX_HISTORY {
+                if h.3.len() >= max_history() {
                     h.3.pop_front();
                 }
                 h.3.push_back(SpeedPoint { up: du, down: dd });
@@ -306,7 +306,7 @@ impl Telemetry {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let mut g = self.events.lock().unwrap();
-        if g.len() >= MAX_EVENTS {
+        if g.len() >= max_events() {
             g.pop_front();
         }
         g.push_back(LogEvent {

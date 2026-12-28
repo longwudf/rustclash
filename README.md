@@ -22,7 +22,7 @@
 | **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5、Snell v1–v4、ShadowTLS v1–v3 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
 | **规则与路由体系** | 兼容 Clash YAML / sing-box JSON / Base64 / 分享链接及 `proxy-providers` 外部代理集；支持多订阅切换、策略组调度、内置 `.mrs` 规则集与设备级策略 |
 | **DNS 与连接管理** | 支持 Fake-IP / Redir-Host 模式、自定义 DoH/UDP 上游、TLS/HTTP 域名嗅探与流量控制，切换模式或出口时仅重连受影响的连接 |
-| **多架构原生部署** | 提供 `aarch64_generic` / `x86_64` / `arm_cortex-a7_neon-vfpv4` 的 `.apk`（OpenWrt APK v3）、`.ipk`（opkg）与 `.tar.gz`，集成 LuCI / UCI 与管理认证 |
+| **多架构原生部署** | 提供 `aarch64_generic` / `x86_64` / `arm_cortex-a7_neon-vfpv4` / `mipsel_24kc` 的 `.apk`（OpenWrt APK v3）、`.ipk`（opkg）与 `.tar.gz`，集成 LuCI / UCI 与管理认证 |
 
 ![RustClash 运行状态，展示当前出口、订阅用量和流量曲线](docs/media/overview.png)
 
@@ -52,7 +52,7 @@
 
 ## 适用环境与快速安装
 
-- 支持 OpenWrt `aarch64_generic`、`x86_64` 与 `arm_cortex-a7_neon-vfpv4` 架构，透明转发覆盖指定 IPv4 网段的 TCP 流量。
+- 支持 OpenWrt `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 与 `mipsel_24kc` 架构，透明转发覆盖指定 IPv4 网段的 TCP 流量。
 - 前往 [Releases](https://github.com/longwudf/rustclash/releases/latest) 下载对应架构的 `.apk`（新版 OpenWrt `apk` 固件）、`.ipk`（`opkg` 固件）或 `.tar.gz`，按 [安装与使用指南](docs/guide.md) 即可一键部署并在 LuCI（**服务 → RustClash**）或独立面板中管理。
 
 [安装与使用指南](docs/guide.md) · [ZTEPlus 插件 ZTEClash](https://github.com/longwudf/zteplus-plugin-zteclash) · [GNU GPL v3.0 许可证](LICENSE)

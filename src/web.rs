@@ -9,6 +9,7 @@ use crate::outbound::{build_outbound, probe_outbound, DialContext};
 use crate::state::{AppState, DraftImport};
 use crate::sub::{fetch_https, parse_subscription_content};
 use crate::tls::{host_roots_loaded, inspect_leaf_pem, normalize_fingerprint, sha256_hex};
+use base64::Engine;
 use rand::RngCore;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -20,13 +21,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
 pub async fn run_web_server(listener: TcpListener, state: Arc<AppState>, health: Arc<crate::health::Health>, token: Arc<str>) -> io::Result<()> {
+    let sessions = Arc::new(crate::auth::LuciSessions::default());
     loop {
         let (stream, _) = listener.accept().await?;
         let st = state.clone();
         let check = health.clone();
         let secret = token.clone();
+        let sessions = sessions.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, st, &check, &secret).await;
+            let _ = handle_http_conn(stream, st, &check, &secret, &sessions).await;
         });
     }
 }
@@ -39,18 +42,41 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>, health: &crate::health::Health, token: &str) -> io::Result<()> {
+async fn handle_http_conn(mut stream: TcpStream, state: Arc<AppState>, health: &crate::health::Health, token: &str, sessions: &crate::auth::LuciSessions) -> io::Result<()> {
     let req = match read_http_request(&mut stream).await {
         Ok(Some(r)) => r,
         _ => return Ok(()),
     };
 
+    // A top-level POST exchanges an rpcd-issued ticket. No persistent cookies or URL secrets.
+    if req.method == "POST" && req.path == "/luci-login" {
+        let path = std::path::Path::new("/var/run/rustclash/luci.ticket");
+        let Some(key) = sessions.redeem(path, &req.body) else {
+            return write_json(&mut stream, 403, &serde_json::json!({"error":"请从 LuCI 重新打开面板"})).await;
+        };
+        let read = |name: &str| std::fs::read_to_string(state.assets_dir.join(name));
+        let css = read("style.css")?;
+        let js = read("app.js")?.replace("</script", "<\\/script");
+        let icon = base64::engine::general_purpose::STANDARD.encode(read("icon.svg")?);
+        let page = read("index.html")?
+            .replace("./icon.svg", &format!("data:image/svg+xml;base64,{icon}"))
+            .replace("<link rel=\"stylesheet\" href=\"./style.css\" />", &format!("<style>{css}</style>"))
+            .replace("<script src=\"./app.js\" defer></script>", "")
+            .replace("</body>", &format!("<script>const rcSession='{key}';\n{js}\n</script></body>"));
+        let header = format!("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nX-Frame-Options: DENY\r\nConnection: close\r\n\r\n", page.len());
+        stream.write_all(header.as_bytes()).await?;
+        return stream.write_all(page.as_bytes()).await;
+    }
     // Only the liveness probe and the LAN auto-configuration script are public.
     if !(req.method == "GET" && matches!(req.path.as_str(), "/health" | "/proxy.pac")) {
         if !crate::auth::same_origin(&req.headers, &req.method) {
             return write_json(&mut stream, 403, &serde_json::json!({"error": "跨源请求被拒绝"})).await;
         }
-        if !crate::auth::authorized(req.headers.get("authorization").map(String::as_str), token) {
+        let auth = req.headers.get("authorization").map(String::as_str);
+        if !crate::auth::authorized(auth, token) && !sessions.accepts(auth) {
+            if auth.is_some_and(|s| s.starts_with("Bearer ")) {
+                return write_json(&mut stream, 403, &serde_json::json!({"error":"凭据无效或会话已过期，请重新登录"})).await;
+            }
             return stream.write_all(b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"RustClash\"\r\nCache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
         }
     }
@@ -770,14 +796,14 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
                     };
                     (opts, cfg.github_proxy.clone(), via)
                 };
-                crate::sub::expand_proxy_providers(
+                if let Err(e) = crate::sub::expand_proxy_providers(
                     &mut bundle,
                     &opts,
                     &gh_proxy,
                     state.upstream_dns,
                     via.as_deref(),
                 )
-                .await;
+                .await { return err_resp(e); }
                 if bundle.nodes.is_empty() {
                     return err_resp("proxy-providers 拉取后未找到可用节点");
                 }
@@ -1016,106 +1042,18 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             }
         }
         ("POST", "/api/sources/refresh_all") => {
-            let (jobs, gh_proxy, via) = {
-                let cfg = state.config.read().unwrap();
-                let list: Vec<(String, String, String, crate::config::DownloadOptions)> = cfg
-                    .sources
-                    .iter()
-                    .filter(|s| s.enabled && !s.url.is_empty())
-                    .map(|s| {
-                        let mut opts = s.options.clone();
-                        if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
-                            opts.user_agent = cfg.global_ua.clone();
-                        }
-                        (
-                            s.id.clone(),
-                            s.title.clone(),
-                            crate::sub::apply_github_proxy(&s.url, &cfg.github_proxy),
-                            opts,
-                        )
-                    })
-                    .collect();
-                let via = {
-                    let pm = state.proxies.read().unwrap();
-                    let (ob, _) = pm.resolve(&cfg.default_group, "");
-                    if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
-                };
-                (list, cfg.github_proxy.clone(), via)
-            };
+            let jobs: Vec<_> = state.config.read().unwrap().sources.iter()
+                .filter(|s| s.enabled && !s.url.is_empty())
+                .map(|s| (s.id.clone(), s.title.clone())).collect();
             let mut updated = 0usize;
-            let mut failed = 0usize;
-            let mut errors: Vec<String> = Vec::new();
-            let mut results: Vec<(String, Vec<crate::config::Node>, crate::config::SubscriptionUsage)> = Vec::new();
-
-            for (id, title, url, opts) in jobs {
-                let primary = if opts.via_proxy { via.as_deref() } else { None };
-                let fetched = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
-                    Ok(v) => Ok(v),
-                    Err(e) => {
-                        let fallback = if opts.via_proxy { None } else { via.as_deref() };
-                        if fallback.is_some() || opts.via_proxy {
-                            fetch_https(&url, &opts, state.upstream_dns, fallback)
-                                .await
-                                .map_err(|_| e)
-                        } else {
-                            Err(e)
-                        }
-                    }
-                };
-                match fetched {
-                    Ok((raw, usage)) => match parse_subscription_content(&raw) {
-                        Ok(mut bundle) => {
-                            if !bundle.proxy_providers.is_empty() {
-                                crate::sub::expand_proxy_providers(
-                                    &mut bundle,
-                                    &opts,
-                                    &gh_proxy,
-                                    state.upstream_dns,
-                                    primary,
-                                )
-                                .await;
-                            }
-                            results.push((id, bundle.nodes, usage));
-                            updated += 1;
-                        }
-                        Err(e) => {
-                            failed += 1;
-                            errors.push(format!("{title}: {e}"));
-                        }
-                    },
-                    Err(e) => {
-                        failed += 1;
-                        errors.push(format!("{title}: {e}"));
-                    }
+            let mut errors = Vec::new();
+            for (id, title) in jobs {
+                match state.refresh_source(&id).await {
+                    Ok(()) => updated += 1,
+                    Err(e) => errors.push(format!("{title}: {e}，已保留原节点")),
                 }
             }
-            if !results.is_empty() {
-                let mut cfg = state.config.read().unwrap().clone();
-                let now_ts = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-                for (id, raw_nodes, usage) in results {
-                    if let Some(src) = cfg.sources.iter_mut().find(|s| s.id == id) {
-                        let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                            raw_nodes,
-                            &src.include_filter,
-                            &src.exclude_filter,
-                        );
-                        if !nodes.is_empty() {
-                            for n in &mut nodes {
-                                n.source_id = Some(src.id.clone());
-                            }
-                            src.nodes = nodes;
-                            src.usage = usage;
-                            src.updated_at = now_ts;
-                        }
-                    }
-                }
-                if let Err(e) = state.apply_config(cfg, true) {
-                    return err_resp(e);
-                }
-            }
+            let failed = errors.len();
             ok_resp(serde_json::json!({
                 "ok": true,
                 "updated": updated,
@@ -1410,90 +1348,9 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let Ok(input) = serde_json::from_slice::<In>(&req.body) else {
                 return err_resp("参数无效");
             };
-            let (url, opts) = {
-                let cfg = state.config.read().unwrap();
-                let Some(s) = cfg.sources.iter().find(|x| x.id == input.id) else {
-                    return err_resp("找不到订阅");
-                };
-                if s.url.is_empty() {
-                    return err_resp("该来源为本地导入，没有 HTTPS 更新地址");
-                }
-                let eff_url = crate::sub::apply_github_proxy(&s.url, &cfg.github_proxy);
-                let mut opts = s.options.clone();
-                if opts.user_agent.trim().is_empty() && !cfg.global_ua.is_empty() {
-                    opts.user_agent = cfg.global_ua.clone();
-                }
-                (eff_url, opts)
-            };
-            let active_proxy = {
-                let cfg = state.config.read().unwrap();
-                let pm = state.proxies.read().unwrap();
-                let (ob, _) = pm.resolve(&cfg.default_group, "");
-                if cfg.enabled && ob.kind() != "direct" { Some(ob) } else { None }
-            };
-            let primary = if opts.via_proxy { active_proxy.as_deref() } else { None };
-            let (raw, usage) = match fetch_https(&url, &opts, state.upstream_dns, primary).await {
-                Ok(v) => v,
-                Err(e) => {
-                    let fallback = if opts.via_proxy { None } else { active_proxy.as_deref() };
-                    if fallback.is_some() || opts.via_proxy {
-                        match fetch_https(&url, &opts, state.upstream_dns, fallback).await {
-                            Ok(v) => v,
-                            Err(_) => return err_resp(e),
-                        }
-                    } else {
-                        return err_resp(e);
-                    }
-                }
-            };
-            let via = if opts.via_proxy { active_proxy } else { None };
-            let mut bundle = match parse_subscription_content(&raw) {
-                Ok(b) => b,
-                Err(e) => return err_resp(e),
-            };
-            if !bundle.proxy_providers.is_empty() {
-                let gh_proxy = state.config.read().unwrap().github_proxy.clone();
-                crate::sub::expand_proxy_providers(
-                    &mut bundle,
-                    &opts,
-                    &gh_proxy,
-                    state.upstream_dns,
-                    via.as_deref(),
-                )
-                .await;
-            }
-            let mut cfg = state.config.read().unwrap().clone();
-            if let Some(src) = cfg.sources.iter_mut().find(|x| x.id == input.id) {
-                let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                    bundle.nodes,
-                    &src.include_filter,
-                    &src.exclude_filter,
-                );
-                if nodes.is_empty() {
-                    return err_resp("更新后节点为空（或全部被过滤规则排除），已保留旧配置");
-                }
-                for n in &mut nodes {
-                    n.source_id = Some(src.id.clone());
-                }
-                // Prune skip_verify entries whose endpoint changed or gained a pin
-                src.skip_verify.retain(|name, hash| {
-                    nodes.iter().any(|n| {
-                        n.name == *name
-                            && n.fingerprint.is_none()
-                            && !src.pins.contains_key(name)
-                            && compute_skip_binding(&src.id, &src.url, n) == *hash
-                    })
-                });
-                src.nodes = nodes;
-                src.usage = usage;
-                src.updated_at = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0);
-            }
-            match state.apply_config(cfg, true) {
+            match state.refresh_source(&input.id).await {
                 Ok(()) => ok_resp(serde_json::json!({"ok": true})),
-                Err(e) => err_resp(e),
+                Err(e) => err_resp(format!("{e}，已保留原节点")),
             }
         }
         ("POST", "/api/sources/delete") => {
@@ -1728,6 +1585,7 @@ async fn dispatch_api(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde_j
             let (ob, chain) = pm.resolve(&default_grp, "www.gstatic.com");
             let proxy_res = probe_outbound(ob.as_ref(), &test_url).await;
             ok_resp(serde_json::json!({
+                "direct": ob.kind() == "direct",
                 "roots_loaded": host_roots_loaded(),
                 "dns_ok": dns_ok,
                 "dns_ms": dns_ms,
@@ -1943,6 +1801,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
         "upstream_dns": state.upstream_dns.to_string(),
         "roots_loaded": host_roots_loaded(),
         "profile": state.profile_name,
+        "low_memory": crate::netutil::low_memory(),
         "slot_capacity": state.slot_capacity,
         "serial": state.serial.load(Ordering::Relaxed),
         "groups": pm.snapshots(),

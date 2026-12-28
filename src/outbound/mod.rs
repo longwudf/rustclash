@@ -74,6 +74,13 @@ pub struct ProbeResult {
 
 /// Real end-to-end HTTPS 204 / HTTP connectivity probe through an Outbound adapter.
 pub async fn probe_outbound(outbound: &dyn Outbound, test_url: &str) -> Result<ProbeResult, String> {
+    // Include single-node and diagnostic probes, even across config reloads.
+    static BUDGET: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let _permit = if crate::netutil::low_memory() {
+        Some(BUDGET.acquire().await.map_err(|_| "测速已停止")?)
+    } else {
+        None
+    };
     let parsed = url::Url::parse(test_url)
         .unwrap_or_else(|_| url::Url::parse("https://www.gstatic.com/generate_204").unwrap());
     let host = parsed.host_str().unwrap_or("www.gstatic.com").to_string();

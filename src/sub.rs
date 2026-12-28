@@ -42,9 +42,9 @@ pub async fn expand_proxy_providers(
     github_proxy: &str,
     upstream_dns: SocketAddr,
     via_proxy: Option<&dyn Outbound>,
-) {
+) -> Result<(), String> {
     if bundle.proxy_providers.is_empty() {
-        return;
+        return Ok(());
     }
     let specs = bundle.proxy_providers.clone();
     let mut seen_names: HashSet<String> = bundle.nodes.iter().map(|n| n.name.clone()).collect();
@@ -52,12 +52,9 @@ pub async fn expand_proxy_providers(
 
     for spec in specs.into_iter().take(16) {
         let eff_url = apply_github_proxy(&spec.url, github_proxy);
-        let Ok((raw, _)) = fetch_https(&eff_url, opts, upstream_dns, via_proxy).await else {
-            continue;
-        };
-        let Ok(sub_bundle) = parse_subscription_content(&raw) else {
-            continue;
-        };
+        let (raw, _) = fetch_https(&eff_url, opts, upstream_dns, via_proxy).await
+            .map_err(|e| format!("外部代理集下载失败：{e}"))?;
+        let sub_bundle = parse_subscription_content(&raw)?;
         let (filtered, _) = filter_nodes_by_regex(
             sub_bundle.nodes,
             spec.filter.as_deref().unwrap_or(""),
@@ -112,6 +109,7 @@ pub async fn expand_proxy_providers(
             }
         }
     }
+    Ok(())
 }
 
 pub fn apply_github_proxy(url: &str, proxy_prefix: &str) -> String {
@@ -319,7 +317,14 @@ pub async fn fetch_https(
             } else {
                 format!("第 {hop} 次跳转后")
             };
-            return Err(format!("订阅返回 HTTP {status_code}（{where_s}）"));
+            let reason = match status_code {
+                401 | 403 => "授权无效或访问受限",
+                404 | 410 => "订阅地址不存在或已失效",
+                429 => "请求过于频繁，请稍后再试",
+                500..=599 => "订阅服务器暂时不可用",
+                _ => "订阅请求未成功",
+            };
+            return Err(format!("HTTP {status_code}（{where_s}）{reason}"));
         }
 
         let body = if let Some(b) = decoded_body {

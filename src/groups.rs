@@ -290,7 +290,7 @@ impl ProxyManager {
             groups,
             group_order,
             latencies: Arc::new(RwLock::new(HashMap::new())),
-            probe_slots: Arc::new(Semaphore::new(4)),
+            probe_slots: Arc::new(Semaphore::new(if crate::netutil::low_memory() { 2 } else { 4 })),
             aliases,
         }
     }
@@ -542,7 +542,7 @@ impl ProxyManager {
                 };
                 (name, ms)
             });
-            if tasks.len() >= 4 {
+            if tasks.len() >= (if crate::netutil::low_memory() { 2 } else { 4 }) {
                 let (name, ms) = tasks
                     .join_next()
                     .await

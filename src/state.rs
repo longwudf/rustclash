@@ -135,6 +135,47 @@ impl AppState {
         Ok(())
     }
 
+    /// Single, bulk and periodic updates validate a candidate before replacing live nodes.
+    pub async fn refresh_source(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let (original, timestamp, opts, gh, via) = {
+            let cfg = self.config.read().unwrap();
+            let src = cfg.sources.iter().find(|s| s.id == id).ok_or("找不到订阅")?;
+            if src.url.is_empty() { return Err("本地导入没有更新地址".into()); }
+            let mut opts = src.options.clone();
+            if opts.user_agent.trim().is_empty() { opts.user_agent = cfg.global_ua.clone(); }
+            let (ob, _) = self.proxies.read().unwrap().resolve(&cfg.default_group, "");
+            let via = (cfg.enabled && ob.kind() != "direct").then_some(ob);
+            (src.url.clone(), src.updated_at, opts, cfg.github_proxy.clone(), via)
+        };
+        let url = crate::sub::apply_github_proxy(&original, &gh);
+        let fetch = |proxy| crate::sub::fetch_https(&url, &opts, self.upstream_dns, proxy);
+        let primary = if opts.via_proxy { via.as_deref() } else { None };
+        let (raw, usage) = match fetch(primary).await {
+            Err(first) if via.is_some() => {
+                let fallback = if opts.via_proxy { None } else { via.as_deref() };
+                fetch(fallback).await.map_err(|_| first)?
+            }
+            result => result?,
+        };
+        let mut bundle = crate::sub::parse_subscription_content(&raw)?;
+        crate::sub::expand_proxy_providers(&mut bundle, &opts, &gh, self.upstream_dns, primary).await?;
+        let mut cfg = self.config.read().unwrap().clone();
+        let src = cfg.sources.iter_mut().find(|s| s.id == id && s.url == original && s.updated_at == timestamp)
+            .ok_or("更新期间订阅已变更，请重试")?;
+        let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
+            bundle.nodes, &src.include_filter, &src.exclude_filter);
+        if nodes.is_empty() { return Err("没有可用节点，请检查订阅或过滤规则".into()); }
+        for n in &mut nodes { n.source_id = Some(src.id.clone()); }
+        src.skip_verify.retain(|name, hash| nodes.iter().any(|n|
+            n.name == *name && n.fingerprint.is_none() && !src.pins.contains_key(name)
+                && crate::config::compute_skip_binding(&src.id, &src.url, n) == *hash));
+        src.nodes = nodes;
+        src.usage = usage;
+        src.updated_at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64).unwrap_or(0);
+        self.apply_config(cfg, true)
+    }
+
     pub fn recheck_routes(&self) {
         let count = self.telemetry.recheck_routes(
             &self.rules.read().unwrap(),
@@ -347,56 +388,14 @@ impl AppState {
                         .duration_since(std::time::UNIX_EPOCH)
                         .map(|d| d.as_secs() as i64)
                         .unwrap_or(0);
-                    let due: Vec<(String, String, crate::config::DownloadOptions)> = {
-                        let cfg = st2.config.read().unwrap();
-                        cfg.sources
-                            .iter()
-                            .filter(|s| {
-                                !s.url.is_empty()
-                                    && s.interval_hours > 0
-                                    && now_ts - s.updated_at >= (s.interval_hours as i64) * 3600
-                            })
-                            .map(|s| (s.id.clone(), s.url.clone(), s.options.clone()))
-                            .collect()
-                    };
-                    for (sid, url, opts) in due {
-                        let via = if opts.via_proxy {
-                            let cfg = st2.config.read().unwrap();
-                            let pm = st2.proxies.read().unwrap();
-                            let (ob, _) = pm.resolve(&cfg.default_group, "");
-                            if ob.kind() != "direct" { Some(ob) } else { None }
-                        } else {
-                            None
-                        };
-                        if let Ok((raw, usage)) = crate::sub::fetch_https(
-                            &url,
-                            &opts,
-                            st2.upstream_dns,
-                            via.as_deref(),
-                        )
-                        .await
-                        {
-                            if let Ok(bundle) = crate::sub::parse_subscription_content(&raw) {
-                                let mut cfg = st2.config.read().unwrap().clone();
-                                if let Some(src) = cfg.sources.iter_mut().find(|x| x.id == sid) {
-                                    let (mut nodes, _) = crate::sub::filter_nodes_by_regex(
-                                        bundle.nodes,
-                                        &src.include_filter,
-                                        &src.exclude_filter,
-                                    );
-                                    if !nodes.is_empty() {
-                                        for n in &mut nodes {
-                                            n.source_id = Some(src.id.clone());
-                                        }
-                                        src.nodes = nodes;
-                                        src.usage = usage;
-                                        src.updated_at = now_ts;
-                                    }
-                                }
-                                if st2.apply_config(cfg, true).is_ok() {
-                                    st2.telemetry.log("切换", "定时更新", "自动更新订阅成功");
-                                }
-                            }
+                    let due: Vec<String> = st2.config.read().unwrap().sources.iter()
+                        .filter(|s| s.enabled && !s.url.is_empty() && s.interval_hours > 0
+                            && now_ts.saturating_sub(s.updated_at) >= i64::from(s.interval_hours) * 3600)
+                        .map(|s| s.id.clone()).collect();
+                    for id in due {
+                        match st2.refresh_source(&id).await {
+                            Ok(()) => st2.telemetry.log("切换", "定时更新", "自动更新订阅成功"),
+                            Err(e) => st2.telemetry.log("警告", "定时更新", &format!("{e}，已保留原节点")),
                         }
                     }
                 }

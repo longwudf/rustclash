@@ -1,5 +1,8 @@
 config rustclash 'config'
 	option enabled '1'
+	option low_memory 'auto'
+	# Multiple dnsmasq instances: select the section used by LAN
+	option dnsmasq_instance ''
 	option web_port '9090'
 	option dns_port '7874'
 	option redir_port '7892'

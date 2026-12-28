@@ -6,7 +6,20 @@
 
 先备份原有配置。以下示例使用 aarch64_generic 安装包，请按固件架构和所选版本替换文件名。
 
+### MT7621 与低内存设备
+
+MT7621 设备可选 `mipsel_24kc`。请同时核对固件和软件源架构，区分大端与小端。登录 GitHub 后，在 [CI](https://github.com/longwudf/rustclash/actions/workflows/ci.yml) 的成功运行中下载 `rustclash-mipsel_24kc`，其中包含 APK、IPK 和压缩包。旧版 Release 不会补发新架构包。Linux x86_64 开发机可用 `sh scripts/build-mipsel.sh` 复现构建，需要 rustup、curl、zstd、binutils 和 qemu-user。
+
+`rustclash.config.low_memory` 默认为 `auto`，内存不超过 256 MiB 时最多同时测速 2 个节点，保留 120 条事件和 60 个速度采样点。设为 `1` 强制启用，设为 `0` 关闭，重启服务生效。代理连接上限独立计算，192 至 768 MiB（不含）为 160 条。单向关闭后，另一方向仍持续传输时不会按固定时长强制断开。
+
 ### 管理认证与网络接管
+
+- LuCI 管理员进入「服务 → RustClash」，选择「使用 LuCI 身份进入面板」。签发操作需要 rpcd 允许执行对应的 init 命令。一次性凭据 30 秒内有效，面板会话最长 30 分钟，刷新或会话过期后从 LuCI 重新进入。退出 LuCI 不会撤销已签发的独立会话，请在共用设备上关闭面板。
+- LuCI 分开显示核心进程、DNS 配置及 Fake-IP 验证、透明代理规则。点击面板「检测出口联网」可使用配置的测速地址验证出口。该项不能覆盖所有终端，使用加密 DNS 的设备仍可能绕过普通 DNS 接管。
+- fw4 下启用透明代理和 DNS 接管后，LAN 发往公网的 IPv4 TCP/UDP 53 请求转交本机 DNS。Fake-IP 和 Google 缓存地址段的 UDP 443 会被拒绝，以便支持回退的客户端使用 TCP。仅支持 UDP 的应用可能受影响。
+- 脚本读取运行配置的 `conf-dir`，支持旧版目录和实例目录。多实例时从 `/var/etc/dnsmasq.conf.*` 文件名选择 LAN 对应的后缀，设置 `rustclash.config.dnsmasq_instance`。如果生成的配置中有显式全局上游、同名文件或实例不明确，脚本会中止接管。先备份 DHCP 设置，将全局 DNS 移到独立的 resolv 文件并配置 `resolvfile`，保留分域规则，或关闭 `hijack_dns` 自行管理。脚本不改写 DHCP 的 UCI 配置。
+- 进程退出时会移除本服务的防火墙规则和 DNS 片段。可执行 `/etc/init.d/rustclash check_network` 和 `logread -e rustclash` 检查结果。更新订阅失败时保留该来源的节点和最后成功更新时间，定时更新错误可在事件中查看。
+
 
 - OpenWrt 服务默认只在 LAN IPv4 的 9090 端口提供管理界面。首次启动后通过 SSH 执行 `cat /etc/rustclash/admin.token` 获取随机密码，用户名为 `admin`。升级会保留此文件。已有非空 `controller_secret` 时优先使用该值，两者都要求 16–256 个非空格可打印 ASCII 字符。变更后请重启服务。
 - 独立运行时默认绑定 127.0.0.1。HTTP 无传输加密，请仅在可信网络使用，远程访问请使用加密隧道。API 使用 `Authorization: Bearer <密码>`。仅健康检查和 PAC 脚本允许匿名读取。第三方跨域面板需要同源代理。

@@ -41,6 +41,7 @@ jobs:
           sh -n scripts/install.sh
           sh -n scripts/build-apk.sh
           sh -n openwrt/etc/init.d/rustclash
+          sh scripts/test-openwrt.sh
       - name: 版本号与前端元素绑定校验
         run: node .github/scripts/verify-static.cjs
 

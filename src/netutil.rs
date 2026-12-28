@@ -268,6 +268,15 @@ pub fn read_process_memory() -> (u64, u64) {
     (rss, hwm)
 }
 
+pub fn low_memory() -> bool {
+    static LOW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *LOW.get_or_init(|| match std::env::var("RUSTCLASH_LOW_MEMORY").as_deref() {
+        Ok("1") => true,
+        Ok("0") => false,
+        _ => matches!(read_mem_total_kib(), 1..=262144),
+    })
+}
+
 pub fn read_mem_total_kib() -> usize {
     let Ok(text) = std::fs::read_to_string("/proc/meminfo") else {
         return 0;
