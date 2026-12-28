@@ -521,6 +521,12 @@ impl RuleEngine {
 
         if !domain.is_empty() {
             let cat = geosite::catalog();
+            // Play services may use a .cn endpoint despite a foreign Play account.
+            if self.preset == RulePreset::BypassCn &&
+                (domain == "services.googleapis.cn" || domain.ends_with(".services.googleapis.cn")) {
+                let target = self.app_groups.get("google").filter(|s| !s.is_empty()).unwrap_or(&self.default_group);
+                return decision(target, "Google Play Services");
+            }
             if self.direct_games && cat.has("games", &domain) {
                 return decision("DIRECT", "游戏平台域名直连");
             }
@@ -777,6 +783,17 @@ pub fn _unused_ip_imports(_: (Ipv4Addr, Ipv6Addr)) {}
 #[cfg(test)]
 mod overview_tests {
     use super::*;
+
+    #[test]
+    fn play_services_obeys_explicit_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.enabled = true;
+        cfg.rules.preset = RulePreset::BypassCn;
+        let host = "services.googleapis.cn";
+        assert!(RuleEngine::compile(&cfg, HashMap::new()).should_fake_ip(host));
+        cfg.rules.extra_direct.push(format!("={host}"));
+        assert!(!RuleEngine::compile(&cfg, HashMap::new()).should_fake_ip(host));
+    }
 
     #[test]
     fn direct_keeps_rule_mappings_but_changes_egress() {

@@ -8,7 +8,7 @@ use crate::telemetry::Telemetry;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, Ordering};
+use portable_atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{oneshot, Semaphore};
@@ -59,7 +59,7 @@ impl AppState {
         let mem_kib = read_mem_total_kib();
         let (profile_name, slot_capacity) = if mem_kib == 0 {
             ("标准".to_string(), 160)
-        } else if mem_kib < 360 * 1024 {
+        } else if mem_kib < 192 * 1024 {
             ("轻量".to_string(), 64)
         } else if mem_kib < 768 * 1024 {
             ("标准".to_string(), 160)

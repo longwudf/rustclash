@@ -8,7 +8,7 @@ use crate::outbound::Outbound;
 use base64::Engine;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use portable_atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -117,7 +117,9 @@ async fn redirect_to(
     }
 
     if !state.rules.read().unwrap().enabled {
-        if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) {
+        let cached_google = matches!(orig.ip(), IpAddr::V4(ip) if matches!(ip.octets(), [142, 250 | 251, _, _]))
+            && matches!(orig.port(), 443 | 5228..=5230);
+        if fake_ip_pin.is_none() && !is_telegram_ip(orig.ip()) && !cached_google {
             return Ok(());
         }
         domain = mapped_domain;
@@ -504,10 +506,14 @@ where
         let (mut cr, mut cw) = tokio::io::split(client);
         let (mut rr, mut rw) = tokio::io::split(remote);
         let total = (outbound.kind() != "direct").then(|| state.clone());
-        let _ = tokio::join!(
-            copy_counted(&mut cr, &mut rw, up, total.clone(), true),
-            copy_counted(&mut rr, &mut cw, down, total, false),
-        );
+        // Bound idle time after a half-close, but allow long active replies.
+        let tx = copy_counted(&mut cr, &mut rw, up.clone(), total.clone(), true);
+        let rx = copy_counted(&mut rr, &mut cw, down.clone(), total, false);
+        tokio::pin!(tx, rx);
+        tokio::select! {
+            r = &mut tx => { r?; drain_active(rx, &down).await?; }
+            r = &mut rx => { r?; drain_active(tx, &up).await?; }
+        }
         Ok(())
     };
     let result = tokio::select! {
@@ -517,6 +523,19 @@ where
     };
     state.telemetry.finish_flow(id);
     result
+}
+
+async fn drain_active<F: std::future::Future<Output = io::Result<()>> + Unpin>(
+    mut remaining: F, bytes: &AtomicU64,
+) -> io::Result<()> {
+    loop {
+        let before = bytes.load(Ordering::Relaxed);
+        match tokio::time::timeout(Duration::from_secs(20), &mut remaining).await {
+            Ok(result) => return result,
+            Err(_) if before == bytes.load(Ordering::Relaxed) => return Ok(()),
+            Err(_) => continue,
+        }
+    }
 }
 
 async fn copy_counted<R, W>(

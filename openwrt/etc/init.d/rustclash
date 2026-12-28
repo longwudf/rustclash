@@ -29,13 +29,22 @@ setup_firewall() {
 	cleanup_firewall "$lan_bridge"
 
 	if command -v nft >/dev/null 2>&1; then
-		local cidrs_csv
+		local cidrs_csv dns_rule=""
+		if [ "${3:-0}" = 1 ]; then
+			dns_rule="iifname \"$lan_bridge\" ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } meta l4proto { tcp, udp } th dport 53 counter redirect to :53"
+		fi
 		cidrs_csv="$(echo "$REDIRECT_CIDRS" | tr ' ' ',')"
 		nft -f - <<EOF
 table $NFT_TABLE {
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		iifname "$lan_bridge" ip daddr { $cidrs_csv } meta l4proto tcp redirect to :$redir_port
+		$dns_rule
+		iifname "$lan_bridge" ip daddr 142.250.0.0/15 tcp dport { 443, 5228-5230 } counter redirect to :$redir_port
+	}
+	chain quic {
+		type filter hook forward priority -1; policy accept;
+		iifname "$lan_bridge" ip daddr { 198.18.0.0/16, 142.250.0.0/15 } udp dport 443 counter reject
 	}
 }
 EOF
@@ -115,7 +124,7 @@ supervise() {
 	done
 	kill -0 "$child" 2>/dev/null || return 1
 	if [ "$transparent" = 1 ]; then
-		setup_firewall "$redir_port" "$bridge" || return 1
+		setup_firewall "$redir_port" "$bridge" "$hijack" || return 1
 	fi
 	if [ "$hijack" = 1 ]; then
 		setup_dnsmasq "$dns_port" || return 1
