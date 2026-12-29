@@ -1,6 +1,12 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use rand::RngCore;
-use std::{collections::HashMap, fs, io::{self, Write}, path::Path, sync::Arc};
+use std::{
+    collections::HashMap,
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+};
 use subtle::ConstantTimeEq;
 
 // A configured controller secret takes precedence. Never put generated credentials
@@ -55,20 +61,29 @@ pub fn authorized(header: Option<&str>, token: &str) -> bool {
         return bool::from(value.as_bytes().ct_eq(token.as_bytes()));
     }
     if scheme.eq_ignore_ascii_case("basic") {
-        let Ok(raw) = STANDARD.decode(value) else { return false };
-        return raw.strip_prefix(b"admin:").is_some_and(|v| bool::from(v.ct_eq(token.as_bytes())));
+        let Ok(raw) = STANDARD.decode(value) else {
+            return false;
+        };
+        return raw
+            .strip_prefix(b"admin:")
+            .is_some_and(|v| bool::from(v.ct_eq(token.as_bytes())));
     }
     false
 }
 
 pub fn same_origin(headers: &HashMap<String, String>, method: &str) -> bool {
     if let Some(origin) = headers.get("origin") {
-        return headers.get("host").is_some_and(|host| origin == &format!("http://{host}"));
+        return headers
+            .get("host")
+            .is_some_and(|host| origin == &format!("http://{host}"));
     }
     // Browsers automatically resend Basic credentials. Writes without Origin
     // are only accepted from explicit API clients carrying a Bearer token.
-    matches!(method, "GET" | "HEAD") || headers.get("authorization")
-        .and_then(|v| v.split_once(' ')).is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+    matches!(method, "GET" | "HEAD")
+        || headers
+            .get("authorization")
+            .and_then(|v| v.split_once(' '))
+            .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
 }
 
 #[cfg(test)]
@@ -109,7 +124,10 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
         }
         fs::write(&path, "").unwrap();
         assert!(load_token(&dir, "").is_err());

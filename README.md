@@ -14,12 +14,14 @@
 
 ---
 
+> **开发分支** · OpenWrt 宿主固定使用 `rillroute-core v0.6.1`。版本号沿用 1.0.5，下载链接仍指向已发布版本。使用旧配置前请阅读[迁移说明](docs/core-migration.md)。
+
 **RustClash** 是面向 OpenWrt 路由器与软路由的纯 Rust 透明代理与智能分流服务，采用静态编译、无垃圾回收架构，在低闪存与低内存占用下提供完整的多协议出站、规则分流、DNS 代理、订阅与策略组管理以及 LuCI / 独立 Web 控制面板。
 
 | 核心特性 | 客观表现 |
 |---|---|
-| **轻量化架构** | `musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），安装包约 **2.3 MiB**，运行常驻内存约 **5–15 MiB**，适配小闪存与低内存设备 |
-| **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5、Snell v1–v4、ShadowTLS v1–v3 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
+| **轻量化架构** | `musl` 纯 Rust 静态单文件（零 C 依赖、零 GC），按资源档位限制并发连接，适配小闪存与低内存设备 |
+| **多协议与传输** | 支持 VLESS（含 REALITY / XTLS-Vision）、VMess、Trojan、Shadowsocks（含 SS-2022）、AnyTLS、Hysteria2、TUIC v5 及 SOCKS5/HTTP，覆盖主流传输与浏览器 TLS 指纹 |
 | **规则与路由体系** | 兼容 Clash YAML / sing-box JSON / Base64 / 分享链接及 `proxy-providers` 外部代理集；支持多订阅切换、策略组调度、内置 `.mrs` 规则集与设备级策略 |
 | **DNS 与连接管理** | 支持 Fake-IP / Redir-Host 模式、自定义 DoH/UDP 上游、TLS/HTTP 域名嗅探与流量控制，切换模式或出口时仅重连受影响的连接 |
 | **多架构原生部署** | 提供 `aarch64_generic` / `x86_64` / `arm_cortex-a7_neon-vfpv4` 的 `.apk`（OpenWrt APK v3）、`.ipk`（opkg）与 `.tar.gz`，集成 LuCI / UCI 与管理认证 |
@@ -37,7 +39,7 @@
 
 ## 功能概览
 
-- **协议与传输层**：内置 Shadowsocks（含 SS-2022 BLAKE3 与插件）、Trojan、VMess（AEAD）、VLESS（含 REALITY / `xtls-rprx-vision`）、AnyTLS（会话复用与证书指纹绑定）、Hysteria2（QUIC / Salamander / 端口跳跃）、TUIC v5、Snell v1–v4、ShadowTLS v1–v3、SOCKS5/HTTP 以及 `dialer-proxy` 链式代理；覆盖 TCP、TLS 1.3/1.2、浏览器 TLS 指纹、WebSocket（含 0-RTT Early Data）、HTTPUpgrade、HTTP/2、gRPC、XHTTP 与 QUIC。
+- **协议与传输层**：内置 Shadowsocks（含 SS-2022 BLAKE3 与插件）、Trojan、VMess（AEAD）、VLESS（含 REALITY / `xtls-rprx-vision`）、AnyTLS（会话复用与证书指纹绑定）、Hysteria2（QUIC / Salamander / 端口跳跃）、TUIC v5、SOCKS5/HTTP 以及 `dialer-proxy` 链式代理；覆盖 TCP、TLS 1.3/1.2、浏览器 TLS 指纹、WebSocket、HTTP/2、gRPC、XHTTP 与 QUIC。
 - **订阅、策略组与规则**：支持多订阅管理与快速切换、手动选择（`select`）、自动选优（`url-test`）、故障切换（`fallback`）与负载均衡（`load-balance`）；支持常见 Clash 规则语法、内置 MetaCubeX `.mrs` 按需加载、远程 `Rule-Providers` 与局域网设备分流。
 - **DNS、嗅探与流量控制**：支持 Fake-IP（黑/白名单过滤）、自定义 UDP/TCP/DoH 上游、`nameserver-policy`、自定义 Hosts、TLS SNI / HTTP Host 透明嗅探、常用端口限制以及目标 IP/端口绕过。
 - **Web 控制台与工具**：提供 LuCI 与独立 Web 面板，内置运行状态概览、快捷出口切换、实时流量统计、生效规则检索、活动连接管理、网络连通与归属诊断、PAC 生成与 YAML/JSON 配置导入导出，并兼容标准外部控制 API 与局域网混合代理（SOCKS5/HTTP）。

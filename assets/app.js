@@ -1218,8 +1218,8 @@
       $("connTabCnt").textContent = String(m.active || 0);
       $("stRss").textContent = m.rss > 0 ? (m.rss / 1048576).toFixed(2) + " MiB" : "—";
       $("stLoad").textContent = m.load_avg || "0.00";
-      $("stFake").textContent = String(m.fake_used || 0);
-      $("stDns").textContent = `DNS 虚拟解析 ${m.dns_proxy || 0} / 真实解析 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
+      $("stFake").textContent = m.dns_metrics_available === false ? "—" : String(m.fake_used || 0);
+      $("stDns").textContent = m.dns_metrics_available === false ? "当前内核未公开 DNS 统计" : `DNS 虚拟解析 ${m.dns_proxy || 0} / 真实解析 ${m.dns_direct || 0} · 缓存命中 ${m.dns_cache_hits || 0}`;
       // A metrics request sent before a restart must not restore the old timer.
       if (state && m.serial === state.serial) {
         state.core_uptime = m.core_uptime;

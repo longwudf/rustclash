@@ -1,6 +1,6 @@
 # 内置域名与 IP 规则快照（GeoSite / GeoIP MRS）
 
-本目录包含编译期嵌入 RustClash 二进制的精简 `.mrs` 域名与国内 IP 规则快照及校验清单 [lock.json](lock.json)。
+本目录只嵌入国内 IP 规则快照 `geoip-cn.mrs`。域名文件由 `rillroute-core v0.6.1` 内置，13 份内容与迁移前一致。面板沿用完整校验清单 [lock.json](lock.json)。
 
 ## 上游来源与致谢
 
@@ -9,7 +9,7 @@
 
 ## 文件映射
 
-| 本地文件 | 上游路径 | 用途 |
+| 快照文件 | 上游路径 | 用途 |
 | --- | --- | --- |
 | `cn.mrs` | `geo/geosite/cn.mrs` | 国内直连 |
 | `private.mrs` | `geo/geosite/private.mrs` | 本地与保留域名 |

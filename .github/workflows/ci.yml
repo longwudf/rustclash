@@ -73,6 +73,18 @@ jobs:
             cargo test --locked --target ${{ matrix.target }} --quiet
           done
 
+      - name: 隔离环回验证已建立连接的精准断连
+        run: |
+          exe=$(cargo test --locked --target ${{ matrix.target }} --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          test -x "$exe"
+          sudo unshare -n sh -eu -c '
+            ip link set lo up
+            ip addr add 11.0.0.1/32 dev lo
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups "$3" --ignored --exact state::migration::established_streams_survive_selective_reload
+          ' sh "$(id -u)" "$(id -g)" "$exe" | tee "$RUNNER_TEMP/selective.log"
+          grep -q "1 passed" "$RUNNER_TEMP/selective.log"
+
   apk-tools:
     name: 编译 OpenWrt apk-tools v3
     runs-on: ubuntu-24.04
@@ -163,22 +175,9 @@ jobs:
           sh scripts/build-apk.sh "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1" "$RUNNER_TEMP/apk-host/apk"
           ls -lh dist/
 
-  live:
-    name: 外网实测（REALITY 指纹 · QUIC/HTTP3，不阻断）
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    continue-on-error: true
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: test-x86_64-unknown-linux-gnu
-          save-if: false
-      - name: 运行需要公网 TCP/UDP 443 的测试
-        run: cargo test --locked -- --ignored --nocapture
+          wc -c "$bin" dist/*.ipk dist/*.apk
+          cargo tree --locked --target ${{ matrix.target }} --edges normal,build --prefix none > "$RUNNER_TEMP/target-deps"
+          if grep -E '^(openssl(-sys)?|ring|aws-lc(-rs|-sys)?) ' "$RUNNER_TEMP/target-deps"; then exit 1; fi
 
   ci-ok:
     name: CI 全部通过
