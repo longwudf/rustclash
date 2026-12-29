@@ -175,8 +175,8 @@ jobs:
           sh scripts/build-apk.sh "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1" "$RUNNER_TEMP/apk-host/apk"
           ls -lh dist/
 
-          wc -c "$bin" dist/*.ipk dist/*.apk
-          cargo tree --locked --target ${{ matrix.target }} --edges normal,build --prefix none > "$RUNNER_TEMP/target-deps"
+          wc -c "target/${{ matrix.target }}/release/rustclash" dist/*.ipk dist/*.apk
+          cargo tree --locked --color never --target ${{ matrix.target }} --edges normal,build --prefix none > "$RUNNER_TEMP/target-deps"
           if grep -E '^(openssl(-sys)?|ring|aws-lc(-rs|-sys)?) ' "$RUNNER_TEMP/target-deps"; then exit 1; fi
 
   ci-ok:
