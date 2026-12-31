@@ -24,7 +24,7 @@ unset RUSTFLAGS
 export RUSTC_BOOTSTRAP=1 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 export CARGO_TARGET_MIPSEL_UNKNOWN_LINUX_MUSL_RUSTFLAGS="-Zunstable-options -Clinker=rust-lld -Clinker-flavor=gnu-lld -Ctarget-feature=+crt-static -Clink-self-contained=yes -Crelocation-model=static -Cpanic=abort"
 cargo build --locked -Zbuild-std=std,panic_abort --release --target "$target"
-bin="target/$target/release/rustclash"
+bin="${CARGO_TARGET_DIR:-target}/$target/release/rustclash"
 readelf -h "$bin" | grep -i 'little endian'
 readelf -h "$bin" | grep -i 'mips32r2'
 if readelf -l -d "$bin" | grep -E 'INTERP|NEEDED'; then exit 1; fi

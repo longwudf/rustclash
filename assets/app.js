@@ -266,7 +266,7 @@
 
   function renderOverview() {
     if (!state) return;
-    $("coreVer").textContent = "v" + (state.version || "1.0.6");
+    $("coreVer").textContent = "v" + (state.version || "1.1.0");
     $("hdrMeta").textContent = `${state.profile}档 (${state.slot_capacity} 槽) · 上游 DNS ${state.upstream_dns} · CA ${state.roots_loaded ? "已加载" : "内置"}`;
     const modeZh = state.mode === "global" ? "全局模式" : state.mode === "direct" ? "直连模式" : "规则模式";
     $("annText").textContent = state.enabled
@@ -1198,6 +1198,9 @@
     overviewEpoch++;
     const prevLats = state?._latencies || {};
     state = data;
+    const labels = {dns_udp: "DNS UDP", dns_tcp: "DNS TCP", redirect_tcp: "透明代理", mixed: "混合代理"};
+    $("stListeners").textContent = Object.entries(labels).map(([k, label]) =>
+      label + " " + (data.listeners?.[k] == null ? "未启用" : data.listeners[k] ? "正常" : "异常")).join(" · ");
     state._latencies = prevLats;
     renderOverview();
     renderProxiesWall();
@@ -1572,7 +1575,7 @@
       }
       const makeDefault = $("geDefault").checked || old?.name === state.default_group;
       try {
-        await api("groups/save", { groups: next, default_group: makeDefault ? name : undefined });
+        await api("groups/save", { groups: next, default_group: makeDefault ? name : undefined, rename: old && old.name !== name ? {from: old.name, to: name} : undefined });
         $("groupEditor").hidden = true; openGroups.add(name);
         toast("策略组已保存"); await loadStatus();
         if (state.enabled && (cfg.type === "url-test" || cfg.type === "fallback")) {

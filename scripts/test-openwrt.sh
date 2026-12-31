@@ -38,3 +38,23 @@ if setup_dnsmasq 7874 2>/dev/null; then exit 1; fi
 firewall_active() { return 0; }
 if restore_network br-lan; then exit 1; fi
 echo "OpenWrt DNS selection, conflict and rollback checks passed"
+
+# Capture both nft transactions without touching a host table.
+nft() { cat > "$tmp/nft"; }
+setup_firewall 7892 br-lan 1 1
+grep -Fq 'elements = { 443, 5228, 5229, 5230 }' "$tmp/nft"
+setup_firewall 7892 br-lan 1 0
+if grep -Fq 'elements =' "$tmp/nft"; then exit 1; fi
+grep -Fq 'tcp dport @cached_ports' "$tmp/nft"
+grep -Fq '198.18.0.0/16' "$tmp/nft"
+grep -Fq 'th dport 53' "$tmp/nft"
+
+if [ "${RUSTCLASH_TEST_NFT:-0}" = 1 ]; then
+    sudo unshare -n sh -eu -c '
+        nft -f "$1"
+        nft "add element inet rustclash cached_ports { 443, 5228, 5229, 5230 }"
+        nft list set inet rustclash cached_ports | grep -q 5228
+        nft flush set inet rustclash cached_ports
+        if nft list set inet rustclash cached_ports | grep -q 5228; then exit 1; fi
+    ' sh "$tmp/nft"
+fi

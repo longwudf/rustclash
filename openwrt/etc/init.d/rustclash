@@ -29,18 +29,22 @@ setup_firewall() {
 	cleanup_firewall "$lan_bridge"
 
 	if command -v nft >/dev/null 2>&1; then
-		local cidrs_csv dns_rule=""
+		local cidrs_csv dns_rule="" cached=""
+		if [ "${4:-1}" = 1 ]; then
+			cached="elements = { 443, 5228, 5229, 5230 };"
+		fi
 		if [ "${3:-0}" = 1 ]; then
 			dns_rule="iifname \"$lan_bridge\" ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } meta l4proto { tcp, udp } th dport 53 counter redirect to :53"
 		fi
 		cidrs_csv="$(echo "$REDIRECT_CIDRS" | tr ' ' ',')"
 		nft -f - <<EOF
 table $NFT_TABLE {
+	set cached_ports { type inet_service; $cached }
 	chain prerouting {
 		type nat hook prerouting priority dstnat; policy accept;
 		iifname "$lan_bridge" ip daddr { $cidrs_csv } meta l4proto tcp redirect to :$redir_port
 		$dns_rule
-		iifname "$lan_bridge" ip daddr 142.250.0.0/15 tcp dport { 443, 5228-5230 } counter redirect to :$redir_port
+		iifname "$lan_bridge" ip daddr 142.250.0.0/15 tcp dport @cached_ports counter redirect to :$redir_port
 	}
 	chain quic {
 		type filter hook forward priority -1; policy accept;
@@ -200,11 +204,11 @@ supervise() {
 	child="" tries=0 status=1
 	umask 077
 	export RUSTCLASH_READY_FILE="/var/run/rustclash-$$.ready"
-	rm -f "$RUSTCLASH_READY_FILE"
+	rm -f "$RUSTCLASH_READY_FILE" "$RUSTCLASH_READY_FILE.paused"
 	finish_service() {
 		trap '' TERM INT HUP
 		restore_network "$bridge"
-		rm -f "$RUSTCLASH_READY_FILE"
+		rm -f "$RUSTCLASH_READY_FILE" "$RUSTCLASH_READY_FILE.paused"
 		if [ -n "$child" ]; then
 			kill "$child" 2>/dev/null || true
 			wait "$child" 2>/dev/null || true
@@ -213,6 +217,9 @@ supervise() {
 	trap 'exit 0' TERM INT HUP
 	trap finish_service EXIT
 	restore_network "$bridge" || return 1
+	if [ "$transparent" = 1 ] && command -v nft >/dev/null 2>&1; then
+		export RUSTCLASH_NFT_CACHED=1
+	fi
 	"$@" &
 	child=$!
 	while [ "$(cat "$RUSTCLASH_READY_FILE" 2>/dev/null)" != "$child" ]; do
@@ -223,7 +230,9 @@ supervise() {
 	done
 	kill -0 "$child" 2>/dev/null || return 1
 	if [ "$transparent" = 1 ]; then
-		setup_firewall "$redir_port" "$bridge" "$hijack" && firewall_active || return 1
+		cached=1
+		[ ! -f "$RUSTCLASH_READY_FILE.paused" ] || cached=0
+		setup_firewall "$redir_port" "$bridge" "$hijack" "$cached" && firewall_active || return 1
 	fi
 	if [ "$hijack" = 1 ]; then
 		setup_dnsmasq "$dns_port" || return 1

@@ -10,7 +10,7 @@
 
 MT7621 设备可选 `mipsel_24kc`。请同时核对固件和软件源架构，区分大端与小端。登录 GitHub 后，在 [CI](https://github.com/longwudf/rustclash/actions/workflows/ci.yml) 的成功运行中下载 `rustclash-mipsel_24kc`，其中包含 APK、IPK 和压缩包。旧版 Release 不会补发新架构包。Linux x86_64 开发机可用 `sh scripts/build-mipsel.sh` 复现构建，需要 rustup、curl、zstd、binutils 和 qemu-user。
 
-`rustclash.config.low_memory` 默认为 `auto`，内存不超过 256 MiB 时最多同时测速 2 个节点，保留 120 条事件和 60 个速度采样点。设为 `1` 强制启用，设为 `0` 关闭，重启服务生效。代理连接上限独立计算，192 至 768 MiB（不含）为 160 条。单向关闭后，另一方向仍持续传输时不会按固定时长强制断开。
+`rustclash.config.low_memory` 默认为 `auto`，内存不超过 256 MiB 时最多同时测速 2 个节点，面板最多返回最近 120 条事件和 60 个速度采样点，核心内部缓存上限见[迁移说明](core-migration.md)。设为 `1` 强制启用，设为 `0` 关闭，重启服务生效。代理连接上限独立计算，192 至 768 MiB（不含）为 160 条。单向关闭后，另一方向仍持续传输时不会按固定时长强制断开。
 
 ### 管理认证与网络接管
 
@@ -28,19 +28,19 @@ MT7621 设备可选 `mipsel_24kc`。请同时核对固件和软件源架构，�
 
 ### 方式一：安装 `.apk` 包（OpenWrt APK 固件）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.apk`（如 `rustclash_1.0.4-r1_aarch64_generic.apk`，可用 `apk --print-arch` 确认架构），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.apk`（如 `rustclash_1.0.6-r2_aarch64_generic.apk`，可用 `apk --print-arch` 确认架构），上传到路由器 `/tmp/` 后执行：
 
 ```sh
-apk add --allow-untrusted /tmp/rustclash_1.0.4-r1_aarch64_generic.apk
+apk add --allow-untrusted /tmp/rustclash_1.0.6-r2_aarch64_generic.apk
 ```
 
 ### 方式二：安装 `.ipk` 包（OpenWrt opkg 固件）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.4-1_aarch64_generic.ipk`，可用 `opkg print-architecture` 确认架构），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.6-2_aarch64_generic.ipk`，可用 `opkg print-architecture` 确认架构），上传到路由器 `/tmp/` 后执行：
 
 ```sh
 opkg update
-opkg install /tmp/rustclash_1.0.4-1_aarch64_generic.ipk
+opkg install /tmp/rustclash_1.0.6-2_aarch64_generic.ipk
 ```
 
 安装完成后会自动启用并启动服务：
@@ -52,7 +52,7 @@ opkg install /tmp/rustclash_1.0.4-1_aarch64_generic.ipk
 压缩包中的脚本依赖 OpenWrt 的目录结构和服务管理工具。请在解压前核对校验值。
 
 ```sh
-tar -xzf rustclash-1.0.4-linux-aarch64_generic.tar.gz
+tar -xzf rustclash-1.0.6-linux-aarch64_generic.tar.gz
 cd rustclash && ./install.sh
 ```
 

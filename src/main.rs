@@ -1,23 +1,8 @@
 mod auth;
-mod config;
-mod dns;
-mod geosite;
-mod groups;
-mod health;
-mod inbound;
-mod netutil;
-mod outbound;
-mod quic_crypto;
-mod reality;
-mod rules;
-mod shadowtls;
 mod state;
-mod sub;
-mod telemetry;
-mod tls;
-mod transport;
 mod web;
-
+use rillroute_core::{dns, geosite, netutil, outbound, rules, tls, transport};
+use state::{config, sub};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -33,7 +18,10 @@ struct CliArgs {
 }
 
 fn detect_openwrt_upstream_dns() -> Option<SocketAddr> {
-    for path in ["/tmp/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf.auto"] {
+    for path in [
+        "/tmp/resolv.conf.d/resolv.conf.auto",
+        "/tmp/resolv.conf.auto",
+    ] {
         if let Ok(txt) = std::fs::read_to_string(path) {
             for line in txt.lines() {
                 let t = line.trim();
@@ -92,7 +80,10 @@ fn parse_args() -> CliArgs {
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "--version" => {
-                println!("RustClash v{} (Pure Rust OpenWrt Edition)", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "RustClash v{} (Pure Rust OpenWrt Edition)",
+                    env!("CARGO_PKG_VERSION")
+                );
                 std::process::exit(0);
             }
             "-h" | "--help" => {
@@ -187,40 +178,32 @@ async fn async_main() -> std::io::Result<()> {
     let cli = parse_args();
     std::fs::create_dir_all(&cli.data_dir)?;
 
-    let roots_ok = tls::init_roots(&cli.data_dir.to_string_lossy());
-    eprintln!("RustClash v1.0.6 starting (system CA roots loaded: {roots_ok})");
-
-    let state = state::AppState::init(
-        cli.lan_ip,
-        cli.upstream_dns,
-        cli.data_dir,
-        cli.assets_dir,
-        cli.lan_bridge,
-    );
-
     let (dns_addr, redir_addr, web_addr) = (cli.dns_addr, cli.redir_addr, cli.web_addr);
-    let token = auth::load_token(&state.data_dir, &state.config.read().unwrap().controller_secret)?;
-
-    // Bind every mandatory socket before serving health or handing DNS to the router.
-    let udp = tokio::net::UdpSocket::bind(dns_addr).await?;
-    let tcp = tokio::net::TcpListener::bind(dns_addr).await?;
-    let redir = tokio::net::TcpListener::bind(redir_addr).await?;
     let web = tokio::net::TcpListener::bind(web_addr).await?;
-    let (health, udp_probe, tcp_probe, redir_probe) = health::Health::new();
-    state.start_background_tasks();
+    let state = state::AppState::init(cli)
+        .await
+        .map_err(std::io::Error::other)?;
+    let token = auth::load_token(
+        &state.data_dir,
+        &state.config.read().unwrap().controller_secret,
+    )?;
     if let Some(path) = std::env::var_os("RUSTCLASH_READY_FILE") {
+        if std::env::var("RUSTCLASH_NFT_CACHED").as_deref() == Ok("1")
+            && !state.config.read().unwrap().enabled
+        {
+            let mut marker = path.clone();
+            marker.push(".paused");
+            std::fs::write(marker, b"")?;
+        }
         std::fs::write(path, std::process::id().to_string())?;
     }
-    eprintln!("RustClash listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
-    // No detached core tasks. If any listener fails, stop serving /health and let
-    // the host supervisor restore networking and restart this process.
+    eprintln!("RustClash v1.1.0 listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
     let result = tokio::select! {
-        r = dns::run_dns_servers(udp, tcp, state.dns.clone(), udp_probe, tcp_probe) => r,
-        r = inbound::run_redirect_server(redir, state.clone(), redir_probe) => r,
-        r = web::run_web_server(web, state.clone(), std::sync::Arc::new(health), token) => r,
-        _ = wait_for_shutdown(&state) => Ok(()),
+        r=web::run_web_server(web,state.clone(),token)=>r,
+        _=wait_for_shutdown(&state)=>Ok(()),
+        _=state.background()=>Err(std::io::Error::other("引擎监听异常")),
     };
-    state.telemetry.disconnect_all();
+    state.engine.shutdown().await;
     result
 }
 
@@ -236,7 +219,7 @@ async fn wait_for_shutdown(_state: &std::sync::Arc<state::AppState>) {
                 _ = sigterm.recv() => break,
                 _ = sigint.recv() => break,
                 _ = sighup.recv() => {
-                    _state.reload_from_disk();
+                    if let Err(e)=_state.reload_from_disk().await {_state.engine.telemetry().log("错误","热重载",&e);}
                 }
             }
         }

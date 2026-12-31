@@ -2,16 +2,17 @@ param(
     [switch]$SkipBuild,
     [string]$Target = "aarch64-unknown-linux-musl",
     [string]$OpenWrtArch = "aarch64_generic",
-    [string]$Version = "1.0.4",
+    [string]$Version = "1.1.0",
     [string]$Release = "1"
 )
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $PSScriptRoot
-$Bin = Join-Path $Root "target\$Target\release\rustclash"
+$TargetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $Root "target" }
+$Bin = Join-Path $TargetDir "$Target\release\rustclash"
 
 if (-not $SkipBuild) {
     Push-Location $Root
-    cargo build --release --target $Target
+    cargo build --locked --release --target $Target
     if ($LASTEXITCODE -ne 0) { throw "cargo build failed" }
     Pop-Location
 }
