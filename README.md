@@ -37,7 +37,7 @@
 
 ## 1.1.0 开发预览
 
-本分支基于 1.0.6，采用固定的 rillroute-core v0.7.1，保留 OpenWrt 多实例 DNS 接管、LuCI 登录和 MT7621 构建。多个订阅可以为同一入口域名设置不同解析器。升级测试前请阅读[迁移与回退说明](docs/core-migration.md)，备份数据目录并检查旧节点。
+本分支基于 1.0.6，采用固定的 rillroute-core v0.7.2，保留 OpenWrt 多实例 DNS 接管、LuCI 登录和 MT7621 构建。多个订阅可以为同一入口域名设置不同解析器。升级测试前请阅读[迁移与回退说明](docs/core-migration.md)，备份数据目录并检查旧节点。
 
 ## 功能概览
 
@@ -56,7 +56,7 @@
 
 ## 适用环境与快速安装
 
-- 支持 OpenWrt `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 与 `mipsel_24kc` 架构，透明转发覆盖指定 IPv4 网段的 TCP 流量。
+- 支持 OpenWrt `aarch64_generic`、`x86_64`、`arm_cortex-a7_neon-vfpv4` 与 `mipsel_24kc` 架构，支持 IPv4 本机与 LAN 透明转发。默认按 Fake-IP 和指定地址接管 TCP，可选全量公网、自定义网段及 UDP 转发。详见[部署指南](docs/guide.md)。
 - 前往 [Releases](https://github.com/longwudf/rustclash/releases/latest) 下载对应架构的 `.apk`（新版 OpenWrt `apk` 固件）、`.ipk`（`opkg` 固件）或 `.tar.gz`，按 [安装与使用指南](docs/guide.md) 即可一键部署并在 LuCI（**服务 → RustClash**）或独立面板中管理。
 
 [安装与使用指南](docs/guide.md) · [ZTEPlus 插件 ZTEClash](https://github.com/longwudf/zteplus-plugin-zteclash) · [GNU GPL v3.0 许可证](LICENSE)

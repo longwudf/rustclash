@@ -3616,6 +3616,9 @@ pub mod sub {
             let mut node = Node {
                 name,
                 kind: "ss".into(),
+                udp: !query
+                    .split('&')
+                    .any(|pair| matches!(pair, "udp=0" | "udp=false")),
                 server,
                 port,
                 cipher: Some(method),
@@ -3787,6 +3790,23 @@ pub mod sub {
     mod tests {
         use super::*;
 
+        #[test]
+        fn udp_defaults_and_explicit_opt_out() {
+            let yaml=b"proxies:\n - {name: a, type: tuic, server: one.example, port: 443, udp: false}\n - {name: b, type: hysteria2, server: two.example, port: 443, password: dummy}\n - {name: c, type: hysteria2, server: three.example, port: 443, udp: false}";
+            let b = parse_subscription_content(yaml).unwrap();
+            assert_eq!(
+                b.nodes.iter().map(|n| n.udp).collect::<Vec<_>>(),
+                [false, true, false]
+            );
+            for link in [
+                "vless://12345678-1234-1234-1234-123456789abc@one.example:443",
+                "ss://aes-128-gcm:dummy@two.example:443",
+                "hy2://dummy@three.example:443",
+            ] {
+                assert!(parse_one_link(link).unwrap().udp);
+                assert!(!parse_one_link(&format!("{link}?udp=false")).unwrap().udp);
+            }
+        }
         #[test]
         fn parses_clash_proxy_providers_snell_shadowtls_and_http_h2_opts() {
             let yaml = r#"

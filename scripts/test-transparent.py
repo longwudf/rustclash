@@ -10,6 +10,9 @@ import tempfile
 import threading
 import time
 
+if os.environ.get("RC_ISOLATED_TEST")!="1" or os.path.samefile("/proc/self/ns/net","/proc/1/ns/net"):
+    raise SystemExit("Use scripts/test-transparent.sh in an isolated Linux test environment")
+
 IP = "11.0.0.1"
 LAN = "192.168.5.1"
 exe = pathlib.Path(sys.argv[1]).resolve()
@@ -65,7 +68,7 @@ if sys.argv[1] == "--peer":
     signal.pause()
     sys.exit(0)
 endpoint("127.0.0.1", 5353, socket.SOCK_DGRAM)
-for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("all", 1, 1)]:
+for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("all", 1, 0), ("all", 1, 1)]:
     with tempfile.TemporaryDirectory() as folder:
         root = pathlib.Path(folder)
         script = root / "init"
@@ -100,6 +103,8 @@ for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("a
                 exchange(IP, 8443, socket.SOCK_STREAM)
             rules = command("nft", "list", "chain", "inet", "rustclash", "tcp_redirect")
             assert rules.count("packets 1 ") == 1, rules
+            output = command("nft", "list", "chain", "inet", "rustclash", "output")
+            assert "counter packets" in output and "packets 0 " not in output, output
             if udp or mode == "custom":
                 exchange(IP, 443, socket.SOCK_DGRAM)
             elif mode == "all":
@@ -114,6 +119,7 @@ for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("a
                 rules = command("nft", "list", "chain", "inet", "rustclash", "udp_proxy")
                 assert "packets 1 " in rules, rules
                 assert "10354:" in command("ip", "-4", "rule")
+            if udp and reject:
                 child = int((root / f"{proc.pid}.ready").read_text())
                 os.kill(child, signal.SIGKILL)
                 assert proc.wait(timeout=8) != 0
@@ -123,3 +129,19 @@ for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("a
                 proc.wait(timeout=8)
             clean()
         print("verified", mode, udp, reject, flush=True)
+
+# Roll back the whole transaction without removing a route owned by another service.
+with tempfile.TemporaryDirectory() as folder:
+    root = pathlib.Path(folder)
+    path = root / "init"
+    path.write_text(init.replace("RUN_DIR=/var/run/rustclash", "RUN_DIR=" + folder))
+    test = 'set -- test; . "$0"; setup_firewall 7892 br-lan 0 1'
+    command("ip", "route", "add", "12.0.0.0/8", "dev", "wan", "table", "100")
+    assert subprocess.run(["sh", "-c", test, str(path)], env=dict(os.environ, RC_UDP="1")).returncode != 0
+    assert "12.0.0.0/8" in command("ip", "route", "show", "table", "100")
+    command("ip", "route", "del", "12.0.0.0/8", "dev", "wan", "table", "100")
+    clean()
+    assert subprocess.run(["sh", "-c", test, str(path)], env=dict(os.environ, RC_MODE="custom",
+                          RC_CIDRS="1.1.1.1/32; false")).returncode != 0
+    clean()
+    print("verified policy conflict and invalid CIDR rollback")

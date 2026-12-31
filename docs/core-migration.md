@@ -8,7 +8,7 @@
 
 ## 运行边界
 
-- 固定标签 v0.7.1，提交 80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1。启用 yaml、dns、redirect、quic、embedded-geosite、udp、reality、vision。未启用 tproxy、wireguard、tun。
+- 固定标签 v0.7.2，提交 411093ffcac7974b946296bdd5a0ea6465203ffa。启用 yaml、dns、redirect、quic、embedded-geosite、udp、reality、vision、tproxy。未启用 wireguard、tun。
 - 订阅 dns.nameserver-policy 可写单个上游或列表。每个来源独立保存，包含该来源展开的代理集节点。解析器自身域名只向宿主 DNS 查询。策略不改写局域网 DNS。订阅可指定私网解析器，请只导入可信来源。
 - 规则集缓存按名称、URL 和行为计算 SHA-256，单文件不超过 2 MiB。同目录临时文件写入后重命名，启动和 SIGHUP 重载可使用本地缓存。配置失败时保留旧运行配置。
 - DNS 健康检查分别探测 UDP 和 TCP。状态接口返回监听器快照，指标接口返回真实查询、缓存、失败和重试计数。fake_used 表示当前占用，fake_at_capacity 表示当前是否已满。核心未公开历史满池次数，兼容字段 fake_full 为 null。
@@ -19,3 +19,7 @@
 ## 验证
 
 CI 检查前端绑定、LuCI 菜单、rpcd ACL、DNS 多实例恢复、两种内存模式、已建立连接的精准断连及锁定版本的协议测试。四架构分别验证静态 ELF 和两种安装包。MT7621 额外通过 QEMU 运行版本检查。构建产物仅供分支复核。
+
+## 升级检查
+
+旧配置未设置 proxy_router 时，默认接管路由器自身的目标流量。回环和 LAN 分别监听，防火墙优先放行带 routing_mark 的核心连接。若已有策略路由，请先检查标记、优先级和路由表是否冲突。透明 UDP 默认关闭。旧节点保存的 udp 布尔值保持原样，需要新默认值时请刷新来源。REALITY 的历史跳过校验设置在加载时移除。

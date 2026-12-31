@@ -5,6 +5,7 @@ if [ "$1" != --private ]; then
 	exec sudo unshare -n sh "$0" --private "$1"
 fi
 [ "$(readlink /proc/self/ns/net)" != "$(readlink /proc/1/ns/net)" ]
+export RC_ISOLATED_TEST=1
 ip link set lo up
 ip link add br-lan type dummy
 ip link set br-lan up
