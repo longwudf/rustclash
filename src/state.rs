@@ -220,14 +220,20 @@ pub fn core_node(node: &config::Node) -> Result<rillroute_core::config::Node, St
     Ok(out)
 }
 fn adapt_node(node: &config::Node, n: &mut rillroute_core::config::Node) -> Result<(), String> {
+    let shadow = |v: &str| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "shadowtls" | "shadow-tls"
+        )
+    };
     if node.kind.eq_ignore_ascii_case("snell")
+        || shadow(&node.kind)
+        || node.obfs.as_deref().is_some_and(shadow)
+        || node.plugin_mode.as_deref().is_some_and(shadow)
         || node.shadow_tls_password.is_some()
         || node.shadow_tls_host.is_some()
         || node.shadow_tls_version.is_some()
-        || node
-            .plugin
-            .as_deref()
-            .is_some_and(|p| p.eq_ignore_ascii_case("shadow-tls"))
+        || node.plugin.as_deref().is_some_and(shadow)
     {
         return Err(format!(
             "节点 {} 使用 Snell 或 ShadowTLS，当前内核不支持，请停用该订阅或移除节点",
@@ -235,8 +241,18 @@ fn adapt_node(node: &config::Node, n: &mut rillroute_core::config::Node) -> Resu
         ));
     }
     if node.kind == "ss"
-        && node.plugin.as_deref() == Some("obfs")
-        && node.plugin_mode.as_deref() == Some("tls")
+        && (node
+            .obfs
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("tls"))
+            || (node
+                .plugin
+                .as_deref()
+                .is_none_or(|p| p.to_ascii_lowercase().contains("obfs"))
+                && node
+                    .plugin_mode
+                    .as_deref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("tls"))))
     {
         return Err(format!(
             "节点 {} 使用暂不支持的 obfs TLS，已阻止无混淆连接",
@@ -901,12 +917,7 @@ impl AppState {
                 };
                 let mut bundle = parse_subscription_content(&raw)?;
                 drop(raw);
-                let failed =
-                    expand_proxy_providers(&mut bundle, &opts, &github, self.upstream_dns, via)
-                        .await;
-                if failed > 0 {
-                    return Err(format!("{failed} 个节点提供方更新失败，已保留旧配置"));
-                }
+                expand_proxy_providers(&mut bundle, &opts, &github, self.upstream_dns, via).await?;
                 let mut cfg = self.config.read().unwrap().clone();
                 let src = cfg
                     .sources
@@ -2361,6 +2372,8 @@ pub mod sub {
     #[derive(Debug, Clone, Default, serde::Serialize)]
     pub struct ProxyProviderSpec {
         pub name: String,
+        #[serde(skip)]
+        inline: Option<Vec<Node>>,
         pub url: String,
         pub filter: Option<String>,
         pub exclude_filter: Option<String>,
@@ -2388,27 +2401,26 @@ pub mod sub {
         github_proxy: &str,
         upstream_dns: SocketAddr,
         via_proxy: Option<&dyn Outbound>,
-    ) -> usize {
+    ) -> Result<(), String> {
         if bundle.proxy_providers.is_empty() {
-            return 0;
+            return Ok(());
         }
-        let mut failed = bundle.proxy_providers.len().saturating_sub(16);
-        let specs = bundle.proxy_providers.clone();
+        let specs = std::mem::take(&mut bundle.proxy_providers);
         let mut seen_names: HashSet<String> = bundle.nodes.iter().map(|n| n.name.clone()).collect();
         let mut provider_nodes: HashMap<String, Vec<String>> = HashMap::new();
 
-        for spec in specs.into_iter().take(16) {
-            let eff_url = apply_github_proxy(&spec.url, github_proxy);
-            let Ok((raw, _)) = fetch_https(&eff_url, opts, upstream_dns, via_proxy).await else {
-                failed += 1;
-                continue;
-            };
-            let Ok(sub_bundle) = parse_subscription_content(&raw) else {
-                failed += 1;
-                continue;
+        for spec in specs {
+            let nodes = if let Some(nodes) = spec.inline {
+                nodes
+            } else {
+                let eff_url = apply_github_proxy(&spec.url, github_proxy);
+                let (raw, _) = fetch_https(&eff_url, opts, upstream_dns, via_proxy)
+                    .await
+                    .map_err(|e| format!("外部代理集下载失败：{e}"))?;
+                parse_subscription_content(&raw)?.nodes
             };
             let (filtered, _) = filter_nodes_by_regex(
-                sub_bundle.nodes,
+                nodes,
                 spec.filter.as_deref().unwrap_or(""),
                 spec.exclude_filter.as_deref().unwrap_or(""),
             );
@@ -2461,7 +2473,7 @@ pub mod sub {
                 }
             }
         }
-        failed
+        Ok(())
     }
 
     #[cfg(test)]
@@ -2593,12 +2605,8 @@ pub mod sub {
                         }
                     }
                 }
-                if dt.contains("proxies:") {
-                    if let Ok(b) = parse_clash_yaml(dt) {
-                        if !b.nodes.is_empty() {
-                            return Ok(b);
-                        }
-                    }
+                if dt.contains("proxies:") || dt.contains("proxy-providers:") {
+                    return parse_clash_yaml(dt);
                 }
                 if contains_share_scheme(dt) {
                     return parse_share_links(dt);
@@ -2626,6 +2634,8 @@ pub mod sub {
             "tuic://",
             "anytls://",
             "snell://",
+            "shadowtls://",
+            "shadow-tls://",
             "socks5://",
             "http://",
             "https://",
@@ -2801,17 +2811,42 @@ pub mod sub {
 
         // Parse proxy-providers (external HTTP node lists, expanded during import/refresh)
         if let Some(pp) = doc.get("proxy-providers").and_then(|v| v.as_mapping()) {
-            for (k, v) in pp.iter().take(16) {
-                if let (Some(name), Some(url)) = (k.as_str(), val_str(v, "url")) {
-                    if url.starts_with("https://") {
-                        bundle.proxy_providers.push(ProxyProviderSpec {
-                            name: name.to_string(),
-                            url,
-                            filter: val_str(v, "filter"),
-                            exclude_filter: val_str(v, "exclude-filter"),
-                        });
+            if pp.len() > 16 {
+                return Err("代理集数量超过 16 个".into());
+            }
+            let mut remaining = 512usize.saturating_sub(bundle.nodes.len());
+            for (k, v) in pp {
+                let name = k.as_str().ok_or("代理集缺少名称")?.to_owned();
+                let url = val_str(v, "url").unwrap_or_default();
+                let inline = if let Some(payload) = v.get("payload").and_then(|v| v.as_sequence()) {
+                    if payload.len() > remaining {
+                        return Err("内联代理集超过 512 节点限制".into());
                     }
-                }
+                    remaining -= payload.len();
+                    let mut nodes = Vec::with_capacity(payload.len());
+                    for p in payload {
+                        let node = parse_clash_proxy(p).ok_or_else(|| {
+                            format!(
+                                "内联代理集 {name} 包含无效或不支持的节点类型 {}",
+                                val_str(p, "type").unwrap_or_default()
+                            )
+                        })?;
+                        super::core_node(&node)?;
+                        nodes.push(node);
+                    }
+                    Some(nodes)
+                } else if url.starts_with("https://") {
+                    None
+                } else {
+                    return Err(format!("代理集 {name} 需要 HTTPS 地址或内联 payload"));
+                };
+                bundle.proxy_providers.push(ProxyProviderSpec {
+                    name,
+                    url,
+                    inline,
+                    filter: val_str(v, "filter"),
+                    exclude_filter: val_str(v, "exclude-filter"),
+                });
             }
         }
 
@@ -3144,7 +3179,28 @@ pub mod sub {
                 .unwrap_or("")
                 .to_ascii_lowercase();
             let kind = match typ.as_str() {
-                "shadowsocks" => "ss",
+                "snell" | "shadowtls" | "shadow-tls" => {
+                    return Err("不支持 Snell 或 ShadowTLS 节点".into())
+                }
+                "shadowsocks" => {
+                    let plugin = ob
+                        .get("plugin")
+                        .and_then(|p| p.as_str())
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if matches!(plugin.as_str(), "shadowtls" | "shadow-tls") {
+                        return Err("不支持 ShadowTLS".into());
+                    }
+                    if plugin.contains("obfs")
+                        && ob
+                            .get("plugin_opts")
+                            .and_then(|o| o.as_str())
+                            .is_some_and(|v| v.to_ascii_lowercase().contains("=tls"))
+                    {
+                        return Err("不支持 SS obfs TLS".into());
+                    }
+                    "ss"
+                }
                 "trojan" => "trojan",
                 "vmess" => "vmess",
                 "vless" => "vless",
@@ -3337,6 +3393,9 @@ pub mod sub {
             let l = line.trim();
             if l.is_empty() || l.starts_with('#') {
                 continue;
+            }
+            if l.starts_with("shadowtls://") || l.starts_with("shadow-tls://") {
+                return Err("不支持 ShadowTLS 分享链接".into());
             }
             match parse_one_link(l) {
                 Some(mut n) => {
@@ -3761,6 +3820,33 @@ pub fn test_cli(dir: PathBuf) -> CliArgs {
 }
 
 #[cfg(test)]
+pub(crate) struct TestDir(pub(crate) PathBuf);
+#[cfg(test)]
+impl TestDir {
+    pub(crate) fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("rustclash-test-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+}
+#[cfg(test)]
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        // Windows can briefly retain a delete-pending entry after rename.
+        for _ in 0..10 {
+            match std::fs::remove_dir_all(&self.0) {
+                Ok(()) => return,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+                Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("test directory cleanup: {e}"),
+            }
+        }
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+#[cfg(test)]
 mod migration {
     use super::*;
     use serde_json::json;
@@ -3863,6 +3949,43 @@ mod migration {
         assert_eq!(probe.active.load(SeqCst), 0);
     }
     #[tokio::test]
+    async fn inline_policy_and_unsupported_transports() {
+        use base64::Engine;
+        let content=b"dns:\n  nameserver-policy:\n    '+.example': tcp://resolver.example:8080\nproxy-providers:\n  p:\n    type: inline\n    payload:\n      - {name: edge, type: socks5, server: node.example, port: 443}\nproxy-groups:\n  - {name: g, type: select, use: [p]}";
+        for raw in [
+            content.to_vec(),
+            base64::engine::general_purpose::STANDARD
+                .encode(content)
+                .into_bytes(),
+        ] {
+            let mut b = sub::parse_subscription_content(&raw).unwrap();
+            sub::expand_proxy_providers(
+                &mut b,
+                &Default::default(),
+                "",
+                "127.0.0.1:53".parse().unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                b.nameserver_policy["+.example"],
+                ["tcp://resolver.example:8080"]
+            );
+            assert_eq!(b.nodes[0].name, "edge");
+            assert_eq!(b.groups[0].proxies, ["edge"]);
+        }
+        for setting in [
+            "obfs: tls",
+            "plugin: obfs-local, plugin-opts: {mode: tls}",
+            "plugin: shadow-tls",
+        ] {
+            let raw=format!("proxies:\n  - {{type: ss, name: n, server: node.example, port: 443, cipher: aes-128-gcm, {setting}}}");
+            let b = sub::parse_subscription_content(raw.as_bytes()).unwrap();
+            assert!(core_node(&b.nodes[0]).is_err(), "{setting}");
+        }
+    }
+    #[tokio::test]
     async fn isolated_policy_bootstraps_once_and_blocks_private_node() {
         use rillroute_core::netutil::TargetAddr;
         fn answer(mut b: Vec<u8>, label: &str) -> Vec<u8> {
@@ -3873,6 +3996,7 @@ mod migration {
             b
         }
         let dir = Temp::new();
+        let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let boot = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let resolver = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut cli = dir.cli();
@@ -3887,11 +4011,15 @@ mod migration {
                     resolver.local_addr().unwrap().port()
                 ),
             ),
-            ("second", "[udp://127.0.0.1:1]".into()),
+            (
+                "second",
+                format!("[udp://{}]", second.local_addr().unwrap()),
+            ),
         ] {
             let content=format!("dns:\n  nameserver-policy:\n    '+.example': {spec}\nproxies:\n  - {{name: same, type: socks5, server: node.example, port: 443}}");
             let mut bundle = sub::parse_subscription_content(content.as_bytes()).unwrap();
             bundle.nodes[0].family = Some("ipv4_only".into());
+            bundle.nodes[0].udp = true;
             cfg.sources.push(config::SubscriptionSource {
                 id: id.into(),
                 enabled: true,
@@ -3932,6 +4060,31 @@ mod migration {
             result.err().unwrap().kind(),
             io::ErrorKind::PermissionDenied
         );
+        let second_key = pm.node_key("second", "same");
+        let second_ob = pm.resolve(second_key, "").0;
+        let upstream = || async {
+            let mut buf = [0; 512];
+            let (n, peer) = second.recv_from(&mut buf).await.unwrap();
+            second
+                .send_to(&answer(buf[..n].to_vec(), "node"), peer)
+                .await
+                .unwrap();
+        };
+        let (_, udp) = timeout(Duration::from_secs(3), async {
+            tokio::join!(upstream(), second_ob.dial_udp(&target))
+        })
+        .await
+        .unwrap();
+        assert_eq!(udp.err().unwrap().kind(), io::ErrorKind::PermissionDenied);
+        let (_, probe) = timeout(Duration::from_secs(3), async {
+            tokio::join!(
+                upstream(),
+                state.engine.delay(second_key, "http://1.1.1.1/")
+            )
+        })
+        .await
+        .unwrap();
+        assert!(probe.is_err());
         assert!(boot.try_recv_from(&mut [0; 512]).is_err());
         state.engine.shutdown().await;
     }
@@ -3976,24 +4129,12 @@ mod migration {
         assert_eq!(state.engine.dns_stats().fake_pool_len, 0);
         state.engine.shutdown().await;
     }
-    struct Temp(PathBuf);
+    use super::TestDir as Temp;
     impl Temp {
-        fn new() -> Self {
-            let path =
-                std::env::temp_dir().join(format!("rustclash-test-{}", rand::random::<u64>()));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
         fn cli(&self) -> CliArgs {
             test_cli(self.0.clone())
         }
     }
-    impl Drop for Temp {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-
     #[tokio::test]
     async fn legacy_sources_and_atomic_failure() {
         let dir = Temp::new();

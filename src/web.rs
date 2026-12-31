@@ -997,16 +997,16 @@ async fn dispatch_inner(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde
                     };
                     (opts, cfg.github_proxy.clone(), via)
                 };
-                let failed = crate::sub::expand_proxy_providers(
+                if let Err(e) = crate::sub::expand_proxy_providers(
                     &mut bundle,
                     &opts,
                     &gh_proxy,
                     state.upstream_dns,
                     via.as_deref(),
                 )
-                .await;
-                if failed > 0 {
-                    return err_resp(format!("{failed} 个节点提供方拉取失败"));
+                .await
+                {
+                    return err_resp(e);
                 }
                 if bundle.nodes.is_empty() {
                     return err_resp("proxy-providers 拉取后未找到可用节点");
@@ -2643,11 +2643,13 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
 }
 
 #[cfg(test)]
+use crate::state::TestDir;
+#[cfg(test)]
 mod overview_api_tests {
     #[tokio::test]
     async fn authenticated_web_and_subscription_draft() {
-        let dir = std::env::temp_dir().join(format!("web-{}", random_hex(12)));
-        std::fs::create_dir(&dir).unwrap();
+        let tmp = TestDir::new();
+        let dir = tmp.0.clone();
         let state = AppState::init(crate::state::test_cli(dir.clone()))
             .await
             .unwrap();
@@ -2724,7 +2726,6 @@ mod overview_api_tests {
         assert_eq!(location["ip"], "192.0.2.1");
         task.abort();
         state.engine.shutdown().await;
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     use super::*;
@@ -2742,8 +2743,8 @@ mod overview_api_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn one_click_updates_mode_rules_dns_and_disk_together() {
-        let dir = std::env::temp_dir().join(format!("overview-{}", random_hex(12)));
-        std::fs::create_dir(&dir).unwrap();
+        let tmp = TestDir::new();
+        let dir = tmp.0.clone();
         let state = AppState::init(crate::state::test_cli(dir.clone()))
             .await
             .unwrap();
@@ -2773,7 +2774,12 @@ mod overview_api_tests {
             .unwrap()
             .unwrap();
         let answer = &packet[..n];
-        assert!(state.engine.dns_stats().fake_pool_len > 0);
+        let stats = state.engine.dns_stats();
+        let metrics = build_metrics_json(&state, false);
+        assert!(stats.fake_pool_len > 0 && stats.hits_proxy > 0);
+        assert_eq!(metrics["dns_proxy"], stats.hits_proxy);
+        assert_eq!(metrics["fake_used"], stats.fake_pool_len);
+        assert!(metrics["fake_full"].is_null());
         assert!(state.health().await.1["dns_tcp"].as_bool().unwrap());
         assert_eq!(&answer[answer.len() - 4..answer.len() - 2], &[198, 18]);
         let invalid = post("/api/quick", json!({"mode":"direct","preset":"invalid"}));
@@ -2785,14 +2791,12 @@ mod overview_api_tests {
         let saved = crate::config::AppConfig::load_from(&state.config_path).unwrap();
         assert_eq!(saved.mode, RunMode::Rule);
         assert_eq!(saved.rules.preset, crate::config::RulePreset::BypassCn);
-        std::fs::remove_file(&state.config_path).unwrap();
-        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test(flavor = "current_thread")]
     async fn homepage_node_select_and_sub_switch_preserve_custom_groups() {
-        let dir = std::env::temp_dir().join(format!("sub-switch-{}", random_hex(12)));
-        std::fs::create_dir(&dir).unwrap();
+        let tmp = TestDir::new();
+        let dir = tmp.0.clone();
         let state = AppState::init(crate::state::test_cli(dir.clone()))
             .await
             .unwrap();
@@ -2888,9 +2892,6 @@ mod overview_api_tests {
         )
         .await;
         assert_eq!(st3, 200);
-
-        let _ = std::fs::remove_file(&state.config_path);
-        let _ = std::fs::remove_dir(dir);
     }
 }
 
@@ -2900,12 +2901,12 @@ mod routing_and_refresh_tests {
     use super::*;
     use crate::config::*;
 
-    async fn app() -> Arc<AppState> {
-        let dir = std::env::temp_dir().join(random_hex(10));
-        std::fs::create_dir_all(&dir).unwrap();
-        AppState::init(crate::state::test_cli(dir.clone()))
+    async fn app() -> (TestDir, Arc<AppState>) {
+        let dir = TestDir::new();
+        let state = AppState::init(crate::state::test_cli(dir.0.clone()))
             .await
-            .unwrap()
+            .unwrap();
+        (dir, state)
     }
     fn post(path: &str, body: serde_json::Value) -> HttpRequest {
         HttpRequest {
@@ -2918,7 +2919,7 @@ mod routing_and_refresh_tests {
     }
     #[tokio::test]
     async fn preview_commit_retains_policy_and_rejects_legacy_protocols() {
-        let s = app().await;
+        let (_dir, s) = app().await;
         for kind in ["snell", "shadowtls", "ss"] {
             let content=format!("proxies:\n  - {{name: legacy, type: {kind}, server: node.example, port: 443, cipher: none, password: test}}");
             let (status, reply) = dispatch_api(
@@ -2967,8 +2968,6 @@ mod routing_and_refresh_tests {
         assert_eq!(cfg.sources[0].nameserver_policy["+.example"].len(), 2);
         assert!(cfg.dns.nameserver_policy.is_empty());
         s.engine.shutdown().await;
-        std::fs::remove_file(&s.config_path).unwrap();
-        std::fs::remove_dir(&s.data_dir).unwrap();
     }
     #[tokio::test]
     async fn disabled_access_control_ignores_saved_device_rules() {
@@ -2981,7 +2980,7 @@ mod routing_and_refresh_tests {
             key: "192.168.1.55".into(),
             target: "DIRECT".into(),
         });
-        let s = app().await;
+        let (_dir, s) = app().await;
         s.apply_config(c.clone(), false).await.unwrap();
         let r = s.rules();
         let d = r.evaluate(
@@ -3000,7 +2999,7 @@ mod routing_and_refresh_tests {
         c.mode = RunMode::Rule;
         c.rules.preset = RulePreset::BypassCn;
         c.traffic.common_ports = vec![80];
-        let s = app().await;
+        let (_dir, s) = app().await;
         s.apply_config(c.clone(), false).await.unwrap();
         let r = s.rules();
         assert!(r.evaluate("example.com", None, 80, None, None).is_proxy);
@@ -3016,7 +3015,7 @@ mod routing_and_refresh_tests {
     }
     #[tokio::test]
     async fn overview_preserves_next_round_robin_member() {
-        let s = app().await;
+        let (_dir, s) = app().await;
         let mut c = AppConfig::default();
         c.enabled = true;
         c.mode = RunMode::Global;
@@ -3058,7 +3057,7 @@ mod routing_and_refresh_tests {
     }
     #[tokio::test]
     async fn rename_preserves_routing_references() {
-        let s = app().await;
+        let (_dir, s) = app().await;
         let mut c = AppConfig::default();
         c.enabled = true;
         c.mode = RunMode::Rule;
@@ -3135,13 +3134,11 @@ mod routing_and_refresh_tests {
         );
         assert_eq!(dispatch_api(&legacy, &s).await.0, 200);
         assert_eq!(s.config.read().unwrap().devices[0].target, "Restored");
-        std::fs::remove_file(&s.config_path).unwrap();
-        std::fs::remove_dir(&s.data_dir).unwrap();
         assert_eq!(actual, "REJECT");
     }
     #[tokio::test]
     async fn scheduled_and_bulk_refresh_expand_providers_and_count_only_commits() {
-        let state = app().await;
+        let (_dir, state) = app().await;
         let mut cfg = AppConfig::default();
         let url = "https://example.org/root.yaml";
         let provider = "https://example.org/list.yaml";
@@ -3198,13 +3195,11 @@ mod routing_and_refresh_tests {
                 }
             })
             .await;
-        std::fs::remove_file(&state.config_path).unwrap();
-        std::fs::remove_dir(&state.data_dir).unwrap();
     }
 
     #[tokio::test]
     async fn mixed_listener_can_retry_after_bind_failure() {
-        let s = app().await;
+        let (_dir, s) = app().await;
         let busy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = busy.local_addr().unwrap();
         let mut c = AppConfig::default();
@@ -3219,7 +3214,7 @@ mod routing_and_refresh_tests {
     }
     #[tokio::test]
     async fn failed_save_leaves_runtime_selection_intact() {
-        let s = app().await;
+        let (_dir, s) = app().await;
         let mut c = AppConfig::default();
         c.groups = vec![ProxyGroupConfig {
             name: "Main".into(),
@@ -3237,8 +3232,6 @@ mod routing_and_refresh_tests {
             &s,
         )
         .await;
-        std::fs::remove_dir(&s.config_path).unwrap();
-        std::fs::remove_dir(&s.data_dir).unwrap();
         assert_ne!(res.0, 200, "{}", res.1);
         assert_eq!(s.engine.proxies().resolve("Main", "").0.name(), "DIRECT");
     }

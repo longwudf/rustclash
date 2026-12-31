@@ -176,8 +176,8 @@ mod tests {
 
     #[test]
     fn persist_random_token_and_refuse_empty_file() {
-        let dir = std::env::temp_dir().join(format!("rustclash-auth-{}", rand::random::<u64>()));
-        fs::create_dir(&dir).unwrap();
+        let tmp = crate::state::TestDir::new();
+        let dir = tmp.0.clone();
         let first = load_token(&dir, "").unwrap();
         assert_eq!(first.len(), 48);
         assert_eq!(first, load_token(&dir, "").unwrap());
@@ -192,7 +192,5 @@ mod tests {
         }
         fs::write(&path, "").unwrap();
         assert!(load_token(&dir, "").is_err());
-        fs::remove_file(path).unwrap();
-        fs::remove_dir(dir).unwrap();
     }
 }
