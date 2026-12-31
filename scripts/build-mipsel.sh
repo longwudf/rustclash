@@ -7,8 +7,19 @@ name=openwrt-toolchain-25.12.6-ramips-mt7621_gcc-14.3.0_musl.Linux-x86_64
 sha=0521891369a3f9f8d85b35ef99e84fd533f7e6f1835a96b0f09d2b98d9d08946
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-curl -fLsS --retry 3 "https://downloads.openwrt.org/releases/25.12.6/targets/ramips/mt7621/$name.tar.zst" -o "$tmp/toolchain.tar.zst"
-echo "$sha  $tmp/toolchain.tar.zst" | sha256sum -c -
+fetch_toolchain() {
+    for base in https://downloads.openwrt.org https://mirrors.tuna.tsinghua.edu.cn/openwrt; do
+        echo "获取 MT7621 工具链 $base"
+        if curl -fLsS --connect-timeout 15 --max-time 90 --retry 1 --retry-max-time 95 \
+            "$base/releases/25.12.6/targets/ramips/mt7621/$name.tar.zst" -o "$tmp/toolchain.tar.zst" &&
+            echo "$sha  $tmp/toolchain.tar.zst" | sha256sum -c -; then
+            return 0
+        fi
+    done
+    echo "MT7621 工具链下载或校验失败" >&2
+    return 1
+}
+fetch_toolchain
 tar --zstd -xf "$tmp/toolchain.tar.zst" -C "$tmp"
 lib="$tmp/$name/toolchain-mipsel_24kc_gcc-14.3.0_musl/lib"
 gcc="$lib/gcc/mipsel-openwrt-linux-musl/14.3.0"
