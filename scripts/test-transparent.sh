@@ -9,6 +9,19 @@ ip link set lo up
 ip link add br-lan type dummy
 ip link set br-lan up
 ip addr add 192.168.5.1/24 dev br-lan
-ip addr add 11.0.0.1/32 dev lo
-ip route add 198.18.0.0/16 dev lo src 127.0.0.1
+unshare -n sleep 180 &
+peer=$!
+service=""
+trap 'kill "$peer" $service 2>/dev/null || true' EXIT
+while [ "$(readlink /proc/$peer/ns/net)" = "$(readlink /proc/self/ns/net)" ]; do sleep .05; done
+ip link add wan type veth peer name remote netns "$peer"
+ip address add 10.0.0.1/30 dev wan
+ip link set wan up
+ip route add default via 10.0.0.2
+nsenter -t "$peer" -n ip link set lo up
+nsenter -t "$peer" -n ip address add 11.0.0.1/32 dev lo
+nsenter -t "$peer" -n ip address add 10.0.0.2/30 dev remote
+nsenter -t "$peer" -n ip link set remote up
+nsenter -t "$peer" -n python3 scripts/test-transparent.py --peer &
+service=$!
 python3 scripts/test-transparent.py "$2"

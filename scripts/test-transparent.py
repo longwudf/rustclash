@@ -39,7 +39,6 @@ def serve(s, dns=False):
 
 def endpoint(ip, port, kind):
     s = socket.socket(socket.AF_INET, kind)
-    s.setsockopt(socket.SOL_SOCKET, socket.SO_MARK, 354)
     s.bind((ip, port))
     if kind == socket.SOCK_STREAM:
         s.listen()
@@ -60,8 +59,11 @@ def clean():
     assert "table 100 " not in command("ip", "-4", "route", "show", "table", "all")
 
 
-endpoint(IP, 8443, socket.SOCK_STREAM)
-endpoint(IP, 443, socket.SOCK_DGRAM)
+if sys.argv[1] == "--peer":
+    endpoint(IP, 8443, socket.SOCK_STREAM)
+    endpoint(IP, 443, socket.SOCK_DGRAM)
+    signal.pause()
+    sys.exit(0)
 endpoint("127.0.0.1", 5353, socket.SOCK_DGRAM)
 for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("all", 1, 1)]:
     with tempfile.TemporaryDirectory() as folder:
@@ -103,8 +105,9 @@ for mode, udp, reject in [("fakeip", 0, 1), ("all", 0, 1), ("custom", 0, 0), ("a
             elif mode == "all":
                 try:
                     exchange(IP, 443, socket.SOCK_DGRAM)
-                except ConnectionRefusedError:
-                    pass
+                except (ConnectionRefusedError, PermissionError):
+                    blocked = command("nft", "list", "chain", "inet", "rustclash", "quic_output")
+                    assert "packets 1 " in blocked, blocked
                 else:
                     raise AssertionError("QUIC was not rejected")
             if udp:
