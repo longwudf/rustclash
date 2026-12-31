@@ -184,7 +184,8 @@ pub fn core_node(node: &config::Node) -> Result<rillroute_core::config::Node, St
         alpn: node.alpn.clone(),
         fingerprint: node.fingerprint.clone(),
         client_fingerprint: node.client_fingerprint.clone(),
-        skip_cert_verify_requested: node.skip_cert_verify_requested,
+        skip_cert_verify_requested: node.reality_public_key.is_none()
+            && node.skip_cert_verify_requested,
         flow: node.flow.clone(),
         network: node.network.clone(),
         ws_path: node.ws_path.clone(),
@@ -318,6 +319,11 @@ fn core_source(
 ) -> Result<rillroute_core::config::SubscriptionSource, String> {
     let mut nodes = Vec::with_capacity(source.nodes.len());
     for node in &source.nodes {
+        if node.reality_public_key.is_some()
+            && (node.fingerprint.is_some() || source.pins.contains_key(&node.name))
+        {
+            return Err(format!("节点 {} 的 REALITY 不允许手动证书指纹", node.name));
+        }
         let out = core_node(node)?;
         if out.sni != node.sni
             && (source.pins.contains_key(&node.name) || source.skip_verify.contains_key(&node.name))
@@ -349,13 +355,29 @@ fn core_source(
 // Only the OpenWrt supervisor opts in. A paused core accepts cached
 // Fake-IP addresses but would otherwise drop redirected real addresses.
 async fn cached_ports(enable: bool) -> Result<(), String> {
+    if std::env::var_os("RUSTCLASH_IPT_ACTIVE").is_some() {
+        return tokio::task::spawn_blocking(move || {
+            let op = if enable { "-D" } else { "-I" };
+            if std::process::Command::new("iptables")
+                .args(["-t", "nat", op, "RC_ACTIVE", "-j", "RETURN"])
+                .status()
+                .is_ok_and(|s| s.success())
+            {
+                Ok(())
+            } else {
+                Err("更新透明代理规则失败".to_owned())
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
     if std::env::var("RUSTCLASH_NFT_CACHED").as_deref() != Ok("1") {
         return Ok(());
     }
     let command = if enable {
-        "add element inet rustclash cached_ports { 443, 5228, 5229, 5230 }"
+        "add element inet rustclash cached_ports { 443, 5228, 5229, 5230 }; add element inet rustclash active_ports { 1-65535 }"
     } else {
-        "flush set inet rustclash cached_ports"
+        "flush set inet rustclash cached_ports; flush set inet rustclash active_ports"
     };
     let status = tokio::task::spawn_blocking(move || {
         std::process::Command::new("nft").arg(command).status()
@@ -375,9 +397,15 @@ struct Runtime {
     lan: IpAddr,
     dns: SocketAddr,
     redirect: SocketAddr,
+    tproxy: Option<SocketAddr>,
+    mark: Option<u32>,
     cache: Arc<Cache>,
 }
 impl Runtime {
+    fn loopback(&self) -> Option<SocketAddr> {
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.redirect.port()));
+        (cfg!(target_os = "linux") && self.redirect != addr).then_some(addr)
+    }
     fn prepare(&self, cfg: &AppConfig, previous: Option<&Config>) -> Result<Config, String> {
         let mut core = Config {
             sources: cfg
@@ -420,9 +448,17 @@ impl Runtime {
             allow_insecure_nodes: cfg.allow_insecure_nodes,
             ..Default::default()
         };
+        core.routing_mark = self.mark;
         core.listeners.push((Listener::Dns, self.dns));
+        if let Some(addr) = self.tproxy {
+            core.udp = true;
+            core.listeners.push((Listener::Tproxy, addr));
+        }
         if cfg!(target_os = "linux") {
             core.listeners.push((Listener::Redirect, self.redirect));
+            if let Some(addr) = self.loopback() {
+                core.listeners.push((Listener::Redirect, addr));
+            }
         }
         if core.mixed.enabled {
             core.listeners
@@ -543,11 +579,14 @@ impl AppState {
             lan: cli.lan_ip,
             dns: cli.dns_addr,
             redirect: cli.redir_addr,
+            tproxy: cli.tproxy_addr,
+            mark: cli.routing_mark,
             cache: Arc::new(Cache(cli.data_dir.join("providers"))),
         };
         let core = runtime.prepare(&cfg, None)?;
         let pem = ca_file(&cli.data_dir);
         let engine = Engine::builder(core)
+            .routing_mark(cli.routing_mark)
             .upstream(cli.upstream_dns)
             .resources(&mem)
             .devices(arp.clone())
@@ -1039,17 +1078,34 @@ impl AppState {
             .get(&(Listener::Redirect, self.runtime.redirect))
             .copied()
             .unwrap_or(false);
+        let local = self.runtime.loopback().map(|a| {
+            snapshot
+                .get(&(Listener::Redirect, a))
+                .copied()
+                .unwrap_or(false)
+        });
+        let transparent_udp = self.runtime.tproxy.map(|a| {
+            snapshot
+                .get(&(Listener::Tproxy, a))
+                .copied()
+                .unwrap_or(false)
+        });
         let mixed = snapshot
             .iter()
             .find(|((kind, _), _)| *kind == Listener::Mixed)
             .map(|(_, ok)| *ok);
         let addr = self.dns_addr();
         let (udp, tcp) = tokio::join!(dns_alive(addr, false), dns_alive(addr, true));
-        let ok =
-            dns && udp && tcp && (redirect || !cfg!(target_os = "linux")) && mixed != Some(false);
+        let ok = dns
+            && udp
+            && tcp
+            && (redirect || !cfg!(target_os = "linux"))
+            && mixed != Some(false)
+            && local != Some(false)
+            && transparent_udp != Some(false);
         (
             if ok { 200 } else { 503 },
-            serde_json::json!({"ok":ok,"dns_udp":udp,"dns_tcp":tcp,"redirect_tcp":redirect,"mixed":mixed}),
+            serde_json::json!({"ok":ok,"dns_udp":udp,"dns_tcp":tcp,"redirect_tcp":redirect,"redirect_local":local,"tproxy":transparent_udp,"mixed":mixed}),
         )
     }
 }
@@ -2153,6 +2209,9 @@ pub mod config {
         }
 
         pub fn skip_verify_active(&self, src: &SubscriptionSource, node: &Node) -> bool {
+            if node.reality_public_key.is_some() {
+                return false;
+            }
             if self.effective_pin(src, node).is_some() {
                 return false;
             }
@@ -2177,6 +2236,14 @@ pub mod config {
             }
             let mut cfg: AppConfig =
                 serde_json::from_slice(&raw).map_err(|e| format!("解析配置失败: {e}"))?;
+            for source in &mut cfg.sources {
+                for node in &mut source.nodes {
+                    if node.reality_public_key.is_some() {
+                        node.skip_cert_verify_requested = false;
+                        source.skip_verify.remove(&node.name);
+                    }
+                }
+            }
             cfg.ensure_default_groups();
             Ok(cfg)
         }
@@ -2994,7 +3061,8 @@ pub mod sub {
                 .map(|x| x as u32),
             disable_reuse: val_bool(v, "disable-reuse"),
             dialer_proxy: val_str(v, "dialer-proxy"),
-            udp: val_bool(v, "udp"),
+            udp: val_bool(v, "udp")
+                || (v.get("udp").is_none() && matches!(kind.as_str(), "tuic" | "hysteria2")),
             ..Default::default()
         };
 
@@ -3056,7 +3124,10 @@ pub mod sub {
             n.xhttp_host = val_str(xhttp, "host");
         }
         if let Some(ro) = v.get("reality-opts") {
-            n.reality_public_key = val_str(ro, "public-key");
+            n.reality_public_key = Some(val_str(ro, "public-key")?);
+            if v.get("fingerprint").is_some() && n.fingerprint.is_none() {
+                n.fingerprint = Some(String::new());
+            }
             n.reality_short_id = val_str(ro, "short-id");
             if n.reality_public_key.is_some() {
                 n.tls = true;
@@ -3131,6 +3202,10 @@ pub mod sub {
                 n.plugin_path = val_str(po, "path");
                 n.plugin_tls = val_bool(po, "tls");
             }
+        }
+        if n.reality_public_key.is_some() {
+            n.skip_cert_verify_requested = false;
+            n.tls = true;
         }
         Some(n)
     }
@@ -3357,9 +3432,11 @@ pub mod sub {
                     .get("flow")
                     .and_then(|v| v.as_str())
                     .map(|s| s.to_string()),
-                reality_public_key: reality_pk,
+                udp: matches!(kind, "hysteria2" | "tuic")
+                    && ob.get("network").and_then(|v| v.as_str()) != Some("tcp"),
+                reality_public_key: reality_pk.clone(),
                 reality_short_id: reality_sid,
-                skip_cert_verify_requested: skip_req,
+                skip_cert_verify_requested: reality_pk.is_none() && skip_req,
                 network,
                 ws_path,
                 ws_host,
@@ -3463,6 +3540,7 @@ pub mod sub {
             return Some(Node {
                 name,
                 kind: "vmess".into(),
+                udp: v.get("udp").and_then(|v| v.as_bool()).unwrap_or(true),
                 server,
                 port,
                 uuid: v.get("id").and_then(|x| x.as_str()).map(|s| s.to_string()),
@@ -3644,6 +3722,12 @@ pub mod sub {
             client_fingerprint: q.get("fp").cloned(),
             flow: q.get("flow").cloned(),
             reality_public_key: q.get("pbk").cloned(),
+            udp: matches!(
+                kind,
+                "ss" | "socks5" | "trojan" | "vless" | "hysteria2" | "tuic"
+            ) && q
+                .get("udp")
+                .is_none_or(|v| matches!(v.as_str(), "1" | "true")),
             reality_short_id: q.get("sid").cloned(),
             alpn: q
                 .get("alpn")
@@ -3691,6 +3775,10 @@ pub mod sub {
                 n.password = pass;
             }
             _ => {}
+        }
+        if n.reality_public_key.is_some() {
+            n.skip_cert_verify_requested = false;
+            n.tls = true;
         }
         Some(n)
     }
@@ -3810,6 +3898,8 @@ pub fn test_cli(dir: PathBuf) -> CliArgs {
     CliArgs {
         dns_addr: addr(),
         redir_addr: addr(),
+        tproxy_addr: None,
+        routing_mark: None,
         web_addr: addr(),
         lan_ip: "127.0.0.1".parse().unwrap(),
         upstream_dns: "127.0.0.1:53".parse().unwrap(),

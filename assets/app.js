@@ -1198,7 +1198,7 @@
     overviewEpoch++;
     const prevLats = state?._latencies || {};
     state = data;
-    const labels = {dns_udp: "DNS UDP", dns_tcp: "DNS TCP", redirect_tcp: "透明代理", mixed: "混合代理"};
+    const labels = {dns_udp: "DNS UDP", dns_tcp: "DNS TCP", redirect_tcp: "透明代理", redirect_local: "本机 TCP", tproxy: "TPROXY", mixed: "混合代理"};
     $("stListeners").textContent = Object.entries(labels).map(([k, label]) =>
       label + " " + (data.listeners?.[k] == null ? "未启用" : data.listeners[k] ? "正常" : "异常")).join(" · ");
     state._latencies = prevLats;

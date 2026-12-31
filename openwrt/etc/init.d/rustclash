@@ -23,59 +23,234 @@ get_lan_ip() {
 	echo "$ip"
 }
 
-setup_firewall() {
-	local redir_port="$1"
-	local lan_bridge="$2"
-	cleanup_firewall "$lan_bridge"
+# Only decimal, canonical values enter nft and iproute2.
+valid_number() {
+	case "$1" in ''|0*|*[!0-9]*) return 1;; esac
+	[ "${#1}" -le 10 ] && awk -v n="$1" -v limit="$2" 'BEGIN { exit !(n <= limit) }'
+}
+valid_cidrs() {
+	case "$1" in ''|*[!0-9./,\ ]*) return 1;; esac
+	[ "${#1}" -le 2048 ] || return 1
+	printf '%s\n' "$1" | awk -F '[ ,]+' '
+	{for(i=1;i<=NF;i++){
+		if(split($i,a,"/")!=2 || a[2]!~/^(0|[1-9][0-9]?)$/ || a[2]>32 || split(a[1],b,"[.]")!=4)exit 1
+		for(j=1;j<=4;j++)if(b[j]!~/^(0|[1-9][0-9]?[0-9]?)$/ || b[j]>255)exit 1
+	}}'
+}
 
-	if command -v nft >/dev/null 2>&1; then
-		local cidrs_csv dns_rule="" cached=""
-		if [ "${4:-1}" = 1 ]; then
-			cached="elements = { 443, 5228, 5229, 5230 };"
-		fi
-		if [ "${3:-0}" = 1 ]; then
-			dns_rule="iifname \"$lan_bridge\" ip daddr != { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16, 224.0.0.0/3 } meta l4proto { tcp, udp } th dport 53 counter redirect to :53"
-		fi
-		cidrs_csv="$(echo "$REDIRECT_CIDRS" | tr ' ' ',')"
-		nft -f - <<EOF
-table $NFT_TABLE {
-	set cached_ports { type inet_service; $cached }
-	chain prerouting {
-		type nat hook prerouting priority dstnat; policy accept;
-		iifname "$lan_bridge" ip daddr { $cidrs_csv } meta l4proto tcp redirect to :$redir_port
-		$dns_rule
-		iifname "$lan_bridge" ip daddr 142.250.0.0/15 tcp dport @cached_ports counter redirect to :$redir_port
-	}
-	chain quic {
-		type filter hook forward priority -1; policy accept;
-		iifname "$lan_bridge" ip daddr { 198.18.0.0/16, 142.250.0.0/15 } udp dport 443 counter reject
-	}
+validate_options() {
+	case "$lan_bridge" in ""|*[!a-zA-Z0-9_.-]*) return 1;; esac
+	case "$mode" in fakeip|all) :;; custom) valid_cidrs "$cidrs" || return 1;; *) return 1;; esac
+	case "$router$udp$reject_quic" in [01][01][01]) :;; *) return 1;; esac
+	valid_number "$mark" 4294967295 && valid_number "$udp_mark" 4294967295 &&
+	valid_number "$udp_table" 252 && valid_number "$udp_port" 65535 &&
+	valid_number "$redir_port" 65535 && [ "$mark" != "$udp_mark" ] && [ "$udp_port" != "$redir_port" ] || return 1
+	if [ "$udp" = 1 ]; then
+		command -v nft >/dev/null && command -v ip >/dev/null &&
+		ip -4 rule show >/dev/null && nft -c -f - <<EOF && return 0
+table inet rustclash_probe_$$ {
+ chain test {
+  type filter hook prerouting priority mangle;
+  meta l4proto udp tproxy ip to 127.0.0.1:$udp_port
+ }
 }
 EOF
-	elif command -v iptables >/dev/null 2>&1; then
-		iptables -t nat -N RUSTCLASH 2>/dev/null || iptables -t nat -F RUSTCLASH || return 1
-		for cidr in $REDIRECT_CIDRS; do
-			iptables -t nat -A RUSTCLASH -p tcp -d "$cidr" -j REDIRECT --to-ports "$redir_port" || return 1
-		done
-		iptables -t nat -C PREROUTING -i "$lan_bridge" -p tcp -j RUSTCLASH 2>/dev/null || \
-			iptables -t nat -I PREROUTING 1 -i "$lan_bridge" -p tcp -j RUSTCLASH
-	else
+		echo "透明 UDP 需要 nftables、kmod-nft-tproxy 和 ip-full" >&2
 		return 1
 	fi
 }
 
+# Record only a dedicated routing table. Never flush a shared table.
+setup_policy() {
+	local hex
+	hex="$(printf '%x' "$udp_mark")" || return 1
+	[ -z "$(ip -4 route show table "$udp_table" 2>/dev/null)" ] || return 1
+	if ip -4 rule show | grep -Eq "lookup $udp_table( |$)|fwmark 0x$hex( |/|$)|^10354:"; then return 1; fi
+	printf '%s %s\n' "$udp_mark" "$udp_table" > "$RUN_DIR/policy" || return 1
+	ip -4 route add local 0.0.0.0/0 dev lo table "$udp_table" &&
+	ip -4 rule add pref 10354 fwmark "$udp_mark" lookup "$udp_table"
+}
+
+cleanup_policy() {
+	local m t
+	[ -s "$RUN_DIR/policy" ] || return 0
+	read -r m t < "$RUN_DIR/policy" || return 1
+	valid_number "$m" 4294967295 && valid_number "$t" 252 || return 1
+	ip -4 rule del pref 10354 fwmark "$m" lookup "$t" 2>/dev/null || true
+	ip -4 route del local 0.0.0.0/0 dev lo table "$t" 2>/dev/null || true
+	if ip -4 rule show | grep -q '^10354:' || ip -4 route show table "$t" 2>/dev/null | grep -q '^local default'; then return 1; fi
+	rm -f "$RUN_DIR/policy"
+}
+
+setup_firewall() {
+	local redir_port="$1" lan_bridge="$2" cached="" active="" dns_rule="" output="" preroute="" route="" forward="" local_quic="" targets bypass cidr
+	local mode="${RC_MODE:-fakeip}" cidrs="${RC_CIDRS:-}" router="${RC_ROUTER:-1}" mark="${RC_MARK:-354}" udp="${RC_UDP:-0}" udp_mark="${RC_UDP_MARK:-1}" udp_table="${RC_TABLE:-100}" udp_port="${RC_PORT:-7893}" reject_quic="${RC_QUIC:-1}"
+	validate_options || return 1
+	cleanup_firewall "$lan_bridge" || return 1
+	bypass="0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 192.0.2.0/24 192.88.99.0/24 192.168.0.0/16 198.19.0.0/16 198.51.100.0/24 203.0.113.0/24 224.0.0.0/3"
+	if command -v ip >/dev/null; then
+		bypass="$bypass $(ip -4 route show dev "$lan_bridge" scope link 2>/dev/null | awk '$1~/^[0-9.]+\/[0-9]+$/ && $1!="0.0.0.0/0"{print $1}')"
+	fi
+	case "$mode" in
+		fakeip) targets="${REDIRECT_CIDRS#* }";;
+		all) targets="0.0.0.0/0";;
+		custom) targets="$(echo "$cidrs" | tr ',' ' ')";;
+	esac
+	if command -v nft >/dev/null 2>&1; then
+		if [ "${4:-1}" = 1 ]; then
+			cached="elements = { 443, 5228, 5229, 5230 };"
+			active="elements = { 1-65535 };"
+		fi
+		[ "${3:-0}" != 1 ] || dns_rule="iifname \"$lan_bridge\" ip daddr != @bypass meta l4proto { tcp, udp } th dport 53 counter redirect to :53"
+		[ "$router" = 0 ] || output="chain output {
+			type nat hook output priority dstnat; policy accept;
+			meta mark $mark return
+			meta nfproto ipv4 meta l4proto tcp jump tcp_redirect
+		}"
+		local extra="" match="ip daddr @targets" real="ip daddr @targets" fake="ip daddr 198.18.0.0/16"
+		[ "$mode" != all ] || real="meta nfproto ipv4"
+		if [ "$mode" = fakeip ]; then
+			extra="ip daddr 142.250.0.0/15 tcp dport @cached_ports counter redirect to :$redir_port"
+			match="ip daddr { 198.18.0.0/16, 142.250.0.0/15 }"
+		elif [ "$mode" = all ]; then
+			match="meta nfproto ipv4"
+		else
+			fake="ip daddr 198.18.0.0/16 ip daddr @targets"
+		fi
+		if [ "$udp" = 1 ]; then
+			local selected="$real" rerouted=""
+			[ "$mode" != fakeip ] || selected="ip daddr @udp_targets"
+			if [ "$router" = 1 ]; then
+				route="chain udp_output {
+					type route hook output priority mangle; policy accept;
+					meta mark $mark return
+					ip daddr @bypass return
+					$selected udp dport @active_ports counter meta mark set $udp_mark
+				}"
+				rerouted="iifname \"lo\" meta mark $udp_mark meta l4proto udp jump udp_proxy"
+			fi
+			preroute="chain udp_in {
+				type filter hook prerouting priority mangle; policy accept;
+				meta mark $mark return
+				ip daddr @bypass return
+				$rerouted
+				iifname \"$lan_bridge\" $selected udp dport @active_ports jump udp_proxy
+			}
+			chain udp_proxy {
+				meta l4proto udp counter tproxy ip to 127.0.0.1:$udp_port meta mark set $udp_mark accept
+			}"
+		elif [ "$reject_quic" = 1 ]; then
+			forward="iifname \"$lan_bridge\" ip daddr != @bypass $match udp dport 443 udp dport @active_ports counter reject"
+			[ "$router" = 0 ] || local_quic="chain quic_output {
+				type filter hook output priority filter; policy accept;
+				meta mark $mark return
+				ip daddr != @bypass $match udp dport 443 udp dport @active_ports counter reject
+			}"
+		fi
+		local csv skip udp_csv
+		csv="$(echo "$targets" | awk '{$1=$1;gsub(/ /,",");print}')"
+		skip="$(echo "$bypass" | awk '{$1=$1;gsub(/ /,",");print}')"
+		udp_csv="198.18.0.0/16, 142.250.0.0/15"
+		[ "$mode" != fakeip ] || udp_csv="$csv, $udp_csv"
+		[ "$mode" != all ] || csv="198.18.0.0/16"
+		nft -f - <<EOF || return 1
+table $NFT_TABLE {
+	set cached_ports { type inet_service; $cached }
+	set active_ports { type inet_service; flags interval; $active }
+	set targets { type ipv4_addr; flags interval; auto-merge; elements = { $csv }; }
+	set udp_targets { type ipv4_addr; flags interval; auto-merge; elements = { $udp_csv }; }
+	set bypass { type ipv4_addr; flags interval; auto-merge; elements = { $skip }; }
+	chain tcp_redirect {
+		ip daddr @bypass return
+		$fake meta l4proto tcp counter redirect to :$redir_port
+		$extra
+		$real tcp dport @active_ports counter redirect to :$redir_port
+	}
+	chain prerouting {
+		type nat hook prerouting priority dstnat; policy accept;
+		$dns_rule
+		iifname "$lan_bridge" meta nfproto ipv4 meta l4proto tcp jump tcp_redirect
+	}
+	$output
+	$preroute
+	$route
+	$local_quic
+	chain quic {
+		type filter hook forward priority -1; policy accept;
+		$forward
+	}
+}
+EOF
+		if [ "$udp" = 1 ] && ! setup_policy; then
+			echo "请检查 ip-full、kmod-nft-tproxy 和策略路由表冲突" >&2
+			cleanup_firewall "$lan_bridge"
+			return 1
+		fi
+	elif command -v iptables >/dev/null 2>&1; then
+		setup_legacy "${4:-1}" || { cleanup_firewall "$lan_bridge"; return 1; }
+	else
+		return 1
+	fi
+	printf '%s %s %s %s\n' "$mode" "$router" "$udp" "$lan_bridge" > "$RUN_DIR/network"
+}
+
+setup_legacy() {
+	local cidr hook
+	iptables -t nat -N RUSTCLASH || return 1
+	iptables -t nat -A RUSTCLASH -m mark --mark "$mark" -j RETURN || return 1
+	for cidr in $bypass; do
+		iptables -t nat -A RUSTCLASH -d "$cidr" -j RETURN || return 1
+	done
+	if [ "$mode" != custom ]; then
+		iptables -t nat -A RUSTCLASH -d 198.18.0.0/16 -p tcp -j REDIRECT --to-ports "$redir_port" || return 1
+	fi
+	iptables -t nat -N RC_ACTIVE || return 1
+	iptables -t nat -A RUSTCLASH -j RC_ACTIVE || return 1
+	[ "$1" = 1 ] || iptables -t nat -A RC_ACTIVE -j RETURN || return 1
+	for cidr in $targets; do
+		iptables -t nat -A RC_ACTIVE -p tcp -d "$cidr" -j REDIRECT --to-ports "$redir_port" || return 1
+	done
+	if [ "$mode" = fakeip ]; then
+		for port in 443 5228 5229 5230; do
+			iptables -t nat -A RC_ACTIVE -p tcp -d 142.250.0.0/15 --dport "$port" -j REDIRECT --to-ports "$redir_port" || return 1
+		done
+	fi
+	iptables -t nat -I PREROUTING 1 -i "$lan_bridge" -p tcp -j RUSTCLASH || return 1
+	[ "$router" = 0 ] || iptables -t nat -I OUTPUT 1 -p tcp -j RUSTCLASH || return 1
+	if [ "$reject_quic" = 1 ]; then
+		iptables -N RC_QUIC || return 1
+		iptables -A RC_QUIC -m mark --mark "$mark" -j RETURN || return 1
+		for cidr in $bypass; do iptables -A RC_QUIC -d "$cidr" -j RETURN || return 1; done
+		[ "$mode" != fakeip ] || targets="198.18.0.0/16 142.250.0.0/15"
+		for cidr in $targets; do iptables -A RC_QUIC -d "$cidr" -j REJECT || return 1; done
+		iptables -I FORWARD 1 -i "$lan_bridge" -p udp --dport 443 -j RC_QUIC || return 1
+		[ "$router" = 0 ] || iptables -I OUTPUT 1 -p udp --dport 443 -j RC_QUIC || return 1
+	fi
+}
+
 cleanup_firewall() {
+	local bridge="$1" old_mode old_router old_udp
+	if [ -s "$RUN_DIR/network" ]; then read -r old_mode old_router old_udp bridge < "$RUN_DIR/network"; fi
+	rm -f "$RUN_DIR/network"
 	if command -v nft >/dev/null 2>&1; then
 		nft delete table $NFT_TABLE 2>/dev/null || true
 	fi
 	if command -v iptables >/dev/null 2>&1; then
 		local lan_bridge
-		lan_bridge="$1"
+		lan_bridge="$bridge"
 		[ -n "$lan_bridge" ] || lan_bridge="$(uci -q get rustclash.config.lan_bridge || echo br-lan)"
 		iptables -t nat -D PREROUTING -i "$lan_bridge" -p tcp -j RUSTCLASH 2>/dev/null || true
+		iptables -t nat -D OUTPUT -p tcp -j RUSTCLASH 2>/dev/null || true
+		iptables -D OUTPUT -p udp --dport 443 -j RC_QUIC 2>/dev/null || true
+		iptables -D FORWARD -i "$lan_bridge" -p udp --dport 443 -j RC_QUIC 2>/dev/null || true
+		iptables -F RC_QUIC 2>/dev/null || true
+		iptables -X RC_QUIC 2>/dev/null || true
 		iptables -t nat -F RUSTCLASH 2>/dev/null || true
 		iptables -t nat -X RUSTCLASH 2>/dev/null || true
+		iptables -t nat -F RC_ACTIVE 2>/dev/null || true
+		iptables -t nat -X RC_ACTIVE 2>/dev/null || true
 	fi
+	cleanup_policy
 }
 
 # Use the actual dnsmasq instance. Do not guess when instances overlap.
@@ -147,15 +322,16 @@ cleanup_dnsmasq() {
 
 firewall_active() {
 	if command -v nft >/dev/null 2>&1; then
-		nft list chain $NFT_TABLE prerouting 2>/dev/null | grep -q 'redirect to'
+		nft list chain $NFT_TABLE tcp_redirect 2>/dev/null | grep -q 'redirect to'
 	else
-		iptables -t nat -S RUSTCLASH 2>/dev/null | grep -q REDIRECT
+		iptables -t nat -S RC_ACTIVE 2>/dev/null | grep -q REDIRECT
 	fi
 }
 
 restore_network() {
-	cleanup_firewall "$1"
-	if ! cleanup_dnsmasq || firewall_active; then
+	local failed=0
+	cleanup_firewall "$1" || failed=1
+	if ! cleanup_dnsmasq || [ "$failed" = 1 ] || firewall_active; then
 		logger -t rustclash "Network recovery incomplete; verify dnsmasq and redirect rules"
 		return 1
 	fi
@@ -179,7 +355,7 @@ luci_ticket() {
 }
 
 check_network() {
-	local file dns=off fw=off core=down
+	local file dns=off fw=off core=down mode=off router=0 udp=0 bridge
 	pidof rustclash >/dev/null && core=running
 	[ ! -f "$RUN_DIR/dns-error" ] || dns=conflict
 	if [ -s "$RUN_DIR/dns-path" ]; then
@@ -193,7 +369,10 @@ check_network() {
 		fi
 	fi
 	firewall_active && fw=installed
-	printf '{"core":"%s","dns":"%s","redirect":"%s"}\n' "$core" "$dns" "$fw"
+	if [ "$fw" = installed ] && [ -s "$RUN_DIR/network" ]; then
+		read -r mode router udp bridge < "$RUN_DIR/network"
+	fi
+	printf '{"core":"%s","dns":"%s","redirect":"%s","mode":"%s","router_output":%s,"udp_tproxy":%s}\n' "$core" "$dns" "$fw" "$mode" "$router" "$udp"
 }
 
 # Run under procd as one foreground service. The supervised child only writes
@@ -203,7 +382,7 @@ supervise() {
 	shift 5
 	child="" tries=0 status=1
 	umask 077
-	export RUSTCLASH_READY_FILE="/var/run/rustclash-$$.ready"
+	export RUSTCLASH_READY_FILE="$RUN_DIR/$$.ready"
 	rm -f "$RUSTCLASH_READY_FILE" "$RUSTCLASH_READY_FILE.paused"
 	finish_service() {
 		trap '' TERM INT HUP
@@ -219,6 +398,8 @@ supervise() {
 	restore_network "$bridge" || return 1
 	if [ "$transparent" = 1 ] && command -v nft >/dev/null 2>&1; then
 		export RUSTCLASH_NFT_CACHED=1
+	elif [ "$transparent" = 1 ]; then
+		export RUSTCLASH_IPT_ACTIVE=1
 	fi
 	"$@" &
 	child=$!
@@ -264,6 +445,18 @@ start_service() {
 	config_get upstream_dns config upstream_dns ""
 	config_get_bool hijack_dns config hijack_dns 1
 	config_get_bool transparent_tcp config transparent_tcp 1
+	local mode cidrs router mark reject_quic udp udp_mark udp_port udp_table
+	config_get mode config redirect_mode fakeip
+	config_get cidrs config redirect_cidrs ""
+	config_get_bool router config proxy_router 1
+	config_get mark config routing_mark 354
+	config_get_bool reject_quic config quic_reject 1
+	config_get_bool udp config transparent_udp 0
+	config_get udp_mark config tproxy_mark 1
+	config_get udp_port config tproxy_port 7893
+	config_get udp_table config tproxy_table 100
+	[ "$udp" = 0 ] || [ "$transparent_tcp" = 1 ] || { echo "透明 UDP 需要启用透明代理" >&2; return 1; }
+	validate_options || { echo "RustClash 透明代理配置无效" >&2; return 1; }
 
 	lan_ip="$(get_lan_ip)" || { echo "RustClash: LAN IPv4 unavailable" >&2; return 1; }
 	case "$lan_bridge" in ""|*[!a-zA-Z0-9_.-]*) return 1;; esac
@@ -281,15 +474,17 @@ start_service() {
 		--web-addr "${lan_ip}:${web_port}" \
 		--dns-addr "127.0.0.1:${dns_port}" \
 		--redir-addr "${lan_ip}:${redir_port}" \
-		--lan-ip "$lan_ip" \
+		--routing-mark "$mark" --lan-ip "$lan_ip" \
 		--data-dir "$DATA_DIR" \
 		--assets-dir "$ASSETS_DIR" \
 		--lan-bridge "$lan_bridge"
+	[ "$udp" = 0 ] || procd_append_param command --tproxy-addr "127.0.0.1:$udp_port"
+	procd_set_param env "RC_MODE=$mode" "RC_CIDRS=$cidrs" "RC_ROUTER=$router" "RC_MARK=$mark" "RC_UDP=$udp" "RC_UDP_MARK=$udp_mark" "RC_TABLE=$udp_table" "RC_PORT=$udp_port" "RC_QUIC=$reject_quic"
 	[ -n "$upstream_dns" ] && procd_append_param command --upstream-dns "$upstream_dns"
 	local low_memory
 	config_get low_memory config low_memory auto
 	case "$low_memory" in
-		0|1) procd_set_param env "RUSTCLASH_LOW_MEMORY=$low_memory";;
+		0|1) procd_append_param env "RUSTCLASH_LOW_MEMORY=$low_memory";;
 	esac
 	procd_set_param respawn 3600 5 5
 	procd_set_param term_timeout 30

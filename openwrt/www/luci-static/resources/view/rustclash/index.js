@@ -26,7 +26,10 @@ return view.extend({
 				status.textContent = [
 					'核心进程 ' + (r.core === 'running' ? '运行中' : '未运行'),
 					'DNS ' + (dns[r.dns] || '未知'),
-					'透明代理 ' + (r.redirect === 'installed' ? '已安装规则' : '未安装规则')
+					'透明代理 ' + (r.redirect === 'installed' ? '已安装规则' : '未安装规则'),
+					'模式 ' + (r.mode || 'off'),
+					'本机代理 ' + (r.router_output ? '开启' : '关闭'),
+					'透明 UDP ' + (r.udp_tproxy ? '开启' : '关闭')
 				].join('　·　');
 			} catch (_) { status.textContent = '无法读取服务状态，请检查 LuCI 权限'; }
 		};

@@ -1039,7 +1039,7 @@ async fn dispatch_inner(req: &HttpRequest, state: &Arc<AppState>) -> (u16, serde
                 "usage": bundle.usage,
                 "nodes": bundle.nodes.iter().map(|n| serde_json::json!({
                     "name": n.name, "type": n.kind, "server": n.server, "port": n.port,
-                    "tls": n.tls, "pinned": n.fingerprint.is_some(), "skip_req": n.skip_cert_verify_requested,
+                    "tls": n.tls, "pinned": n.fingerprint.is_some(), "skip_req": n.reality_public_key.is_none() && n.skip_cert_verify_requested,
                 })).collect::<Vec<_>>(),
                 "groups": bundle.groups.iter().map(|g| serde_json::json!({
                     "name": g.name, "type": g.kind, "count": g.proxies.len(), "include_all": g.include_all
@@ -2067,7 +2067,7 @@ async fn build_status_json(state: &Arc<AppState>) -> (u16, serde_json::Value) {
                     "pinned": cfg_ref.effective_pin(s, n).is_some(),
                     "supports_pin": n.supports_tls_pin(),
                     "skip_verify_active": cfg_ref.skip_verify_active(s, n),
-                    "skip_verify_requested": n.skip_cert_verify_requested,
+                    "skip_verify_requested": n.reality_public_key.is_none() && n.skip_cert_verify_requested,
                     "ports": n.ports,
                     "dialer_proxy": n.dialer_proxy,
                     "favorite": cfg_ref.favorites.iter().any(|v| v == key),
@@ -2554,7 +2554,7 @@ fn export_clash_yaml(state: &Arc<AppState>) -> String {
         if let Some(ref sni) = n.sni {
             y.push_str(&format!(", sni: {}", yaml_esc(sni)));
         }
-        if n.skip_cert_verify_requested {
+        if n.reality_public_key.is_none() && n.skip_cert_verify_requested {
             y.push_str(", skip-cert-verify: true");
         }
         if let Some(ref net) = n.network {
@@ -2968,6 +2968,53 @@ mod routing_and_refresh_tests {
         assert_eq!(cfg.sources[0].nameserver_policy["+.example"].len(), 2);
         assert!(cfg.dns.nameserver_policy.is_empty());
         s.engine.shutdown().await;
+    }
+    #[tokio::test]
+    async fn reality_subscription_roundtrip() {
+        let content = r#"proxies:
+ - {name: real, type: vless, server: node.example, port: 443, uuid: 12345678-1234-1234-1234-123456789abc, tls: true, servername: origin.example, skip-cert-verify: true, reality-opts: {public-key: 'CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA', short-id: 'ab12'}}
+ - {name: hy, type: hysteria2, server: quic.example, port: 443, password: dummy, skip-cert-verify: true}"#;
+        for allow in [false, true] {
+            let (_dir, s) = app().await;
+            let (code, preview) = dispatch_api(
+                &post(
+                    "/api/sources/preview",
+                    serde_json::json!({"content":content}),
+                ),
+                &s,
+            )
+            .await;
+            assert_eq!(code, 200, "{preview}");
+            assert_eq!(preview["nodes"][0]["skip_req"], false);
+            assert_eq!(preview["nodes"][1]["skip_req"], true);
+            let (code, reply) = dispatch_api(
+                &post(
+                    "/api/sources/commit",
+                    serde_json::json!({"ticket":preview["ticket"],"allow_skip_verify":allow}),
+                ),
+                &s,
+            )
+            .await;
+            assert_eq!(code, 200, "{reply}");
+            let path = &s.config_path;
+            let mut saved: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+            saved["sources"][0]["nodes"][0]["skip_cert_verify_requested"] = true.into();
+            std::fs::write(path, serde_json::to_vec(&saved).unwrap()).unwrap();
+            s.reload_from_disk().await.unwrap();
+            let mut cfg = s.config.read().unwrap().clone();
+            cfg.allow_insecure_nodes = false;
+            let source = &cfg.sources[0];
+            assert!(!source.nodes[0].skip_cert_verify_requested);
+            assert!(!cfg.skip_verify_active(source, &source.nodes[0]));
+            assert_eq!(cfg.skip_verify_active(source, &source.nodes[1]), allow);
+            cfg.sources[0].nodes[0].fingerprint = Some("ab".repeat(32));
+            assert!(s.apply_config(cfg, false).await.is_err());
+            s.engine.shutdown().await;
+        }
+        let link=b"vless://12345678-1234-1234-1234-123456789abc@node.example:443?security=reality&pbk=CQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&allowInsecure=1#demo";
+        let n = &parse_subscription_content(link).unwrap().nodes[0];
+        assert!(n.reality_public_key.is_some() && !n.skip_cert_verify_requested);
     }
     #[tokio::test]
     async fn disabled_access_control_ignores_saved_device_rules() {

@@ -10,6 +10,8 @@ struct CliArgs {
     web_addr: SocketAddr,
     dns_addr: SocketAddr,
     redir_addr: SocketAddr,
+    tproxy_addr: Option<SocketAddr>,
+    routing_mark: Option<u32>,
     lan_ip: IpAddr,
     upstream_dns: SocketAddr,
     data_dir: PathBuf,
@@ -50,7 +52,9 @@ fn parse_args() -> CliArgs {
     let mut redir_addr: SocketAddr = std::env::var("RUSTCLASH_REDIR_ADDR")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7892));
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7892));
+    let mut routing_mark = std::env::var("RUSTCLASH_ROUTING_MARK").ok();
+    let mut tproxy_addr = None;
     let mut lan_ip: IpAddr = std::env::var("RUSTCLASH_LAN_IP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -93,7 +97,9 @@ fn parse_args() -> CliArgs {
                      Options:\n\
                        --web-addr <IP:PORT>       Web UI & Clash API (default 127.0.0.1:9090)\n\
                        --dns-addr <IP:PORT>       DNS listener (default 127.0.0.1:7874)\n\
-                       --redir-addr <IP:PORT>     Transparent TCP redirect (default 0.0.0.0:7892)\n\
+                       --redir-addr <IP:PORT>     Transparent TCP redirect (default 127.0.0.1:7892)\n\
+                       --routing-mark <u32>       Linux SO_MARK (nonzero)\n\
+                       --tproxy-addr <IP:PORT>    Linux TPROXY\n\
                        --lan-ip <IP>              Router LAN IPv4 for mixed proxy/PAC (default 0.0.0.0)\n\
                        --upstream-dns <IP:PORT>   Upstream DNS (default auto from resolv.conf.auto)\n\
                        --data-dir <DIR>           Config/data dir (default /etc/rustclash)\n\
@@ -113,6 +119,28 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 if let Ok(a) = args[i].parse() {
                     dns_addr = a;
+                }
+            }
+            "--routing-mark" | "--tproxy-addr" => {
+                let key = &args[i];
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("{key} 缺少参数");
+                    std::process::exit(2);
+                };
+                if key == "--routing-mark" {
+                    routing_mark = Some(value.clone());
+                } else {
+                    tproxy_addr = Some(
+                        value
+                            .parse::<SocketAddr>()
+                            .ok()
+                            .filter(|a| !a.ip().is_unspecified() && a.port() != 0)
+                            .unwrap_or_else(|| {
+                                eprintln!("需要明确的 TPROXY 监听地址");
+                                std::process::exit(2)
+                            }),
+                    );
                 }
             }
             "--redir-addr" if i + 1 < args.len() => {
@@ -153,7 +181,28 @@ fn parse_args() -> CliArgs {
     CliArgs {
         web_addr,
         dns_addr,
-        redir_addr,
+        redir_addr: if redir_addr.ip().is_unspecified() {
+            SocketAddr::new(
+                if lan_ip.is_unspecified() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    lan_ip
+                },
+                redir_addr.port(),
+            )
+        } else {
+            redir_addr
+        },
+        routing_mark: routing_mark.map(|v| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|m| *m != 0)
+                .unwrap_or_else(|| {
+                    eprintln!("routing-mark 必须为非零 u32");
+                    std::process::exit(2)
+                })
+        }),
+        tproxy_addr,
         lan_ip,
         upstream_dns,
         data_dir,
@@ -188,12 +237,16 @@ async fn async_main() -> std::io::Result<()> {
         &state.config.read().unwrap().controller_secret,
     )?;
     if let Some(path) = std::env::var_os("RUSTCLASH_READY_FILE") {
-        if std::env::var("RUSTCLASH_NFT_CACHED").as_deref() == Ok("1")
+        if (std::env::var("RUSTCLASH_NFT_CACHED").as_deref() == Ok("1")
+            || std::env::var_os("RUSTCLASH_IPT_ACTIVE").is_some())
             && !state.config.read().unwrap().enabled
         {
             let mut marker = path.clone();
             marker.push(".paused");
             std::fs::write(marker, b"")?;
+        }
+        if state.health().await.0 != 200 {
+            return Err(std::io::Error::other("监听器未就绪"));
         }
         std::fs::write(path, std::process::id().to_string())?;
     }

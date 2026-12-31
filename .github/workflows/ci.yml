@@ -90,6 +90,13 @@ jobs:
           ' sh "$(id -u)" "$(id -g)" "$exe" | tee "$RUNNER_TEMP/selective.log"
           grep -q "1 passed" "$RUNNER_TEMP/selective.log"
 
+      - name: 隔离验证本机 TCP、QUIC、透明 UDP 与进程退出清理
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          command -v nft || sudo apt-get install -y nftables
+          cargo build --locked --target x86_64-unknown-linux-gnu
+          sh scripts/test-transparent.sh target/x86_64-unknown-linux-gnu/debug/rustclash
+
   apk-tools:
     name: 编译 OpenWrt apk-tools v3
     runs-on: ubuntu-24.04
@@ -206,17 +213,17 @@ jobs:
         with:
           persist-credentials: false
       - name: 校验锁定的核心版本
-        run: grep -F 'rillroute?tag=v0.7.1#80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1' Cargo.lock
+        run: grep -F 'rillroute?tag=v0.7.2#411093ffcac7974b946296bdd5a0ea6465203ffa' Cargo.lock
       - uses: actions/checkout@v6
         with:
           repository: longwudf/rillroute
-          ref: 80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1
+          ref: 411093ffcac7974b946296bdd5a0ea6465203ffa
           path: .ci/core
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: 背压、会话回收、认证、帧长度及来源 DNS
         working-directory: .ci/core
-        run: cargo test --locked -p rillroute-core --lib --no-default-features --features yaml,dns,redirect,quic,embedded-geosite,udp,reality,vision
+        run: cargo test --locked -p rillroute-core --lib --no-default-features --features yaml,dns,redirect,quic,embedded-geosite,udp,reality,vision,tproxy
 
   ci-ok:
     name: CI 全部通过

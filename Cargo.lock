@@ -1291,8 +1291,8 @@ dependencies = [
 
 [[package]]
 name = "rillroute-core"
-version = "0.7.1"
-source = "git+https://github.com/longwudf/rillroute?tag=v0.7.1#80ab5b97edc0c13ca552e5f07b56a3dbe6fd4bd1"
+version = "0.7.2"
+source = "git+https://github.com/longwudf/rillroute?tag=v0.7.2#411093ffcac7974b946296bdd5a0ea6465203ffa"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1329,6 +1329,7 @@ dependencies = [
  "serde_yaml_ng",
  "sha1",
  "sha2",
+ "socket2",
  "tokio",
  "tokio-rustls",
  "url",

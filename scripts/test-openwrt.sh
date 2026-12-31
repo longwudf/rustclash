@@ -39,12 +39,17 @@ firewall_active() { return 0; }
 if restore_network br-lan; then exit 1; fi
 echo "OpenWrt DNS selection, conflict and rollback checks passed"
 
+valid_cidrs '11.0.0.0/8, 12.1.0.0/16'
+for bad in '1.2.3.4/33' '256.1.1.1/8' '1.1.1.1/8;id' '1.2.3.4' '1.2.3.4/1$(id)' '01.2.3.4/5' ''; do
+    if valid_cidrs "$bad"; then exit 1; fi
+done
+if RC_UDP_MARK=354 setup_firewall 7892 br-lan; then exit 1; fi
 # Capture both nft transactions without touching a host table.
 nft() { cat > "$tmp/nft"; }
 setup_firewall 7892 br-lan 1 1
 grep -Fq 'elements = { 443, 5228, 5229, 5230 }' "$tmp/nft"
 setup_firewall 7892 br-lan 1 0
-if grep -Fq 'elements =' "$tmp/nft"; then exit 1; fi
+if grep -Fq 'elements = { 443,' "$tmp/nft"; then exit 1; fi
 grep -Fq 'tcp dport @cached_ports' "$tmp/nft"
 grep -Fq '198.18.0.0/16' "$tmp/nft"
 grep -Fq 'th dport 53' "$tmp/nft"
