@@ -42,7 +42,8 @@ jobs:
           sh -n scripts/install.sh
           sh -n scripts/build-apk.sh
           sh -n openwrt/etc/init.d/rustclash
-          sh scripts/test-openwrt.sh
+          command -v nft || sudo apt-get install -y nftables
+          RUSTCLASH_TEST_NFT=1 sh scripts/test-openwrt.sh
       - name: 版本号与前端元素绑定校验
         run: node .github/scripts/verify-static.cjs
 
@@ -74,6 +75,32 @@ jobs:
             echo "并发回归 · 第 $round 轮"
             cargo test --locked --target ${{ matrix.target }} --quiet
           done
+
+      - name: 低内存模式与自动选择
+        run: RUSTCLASH_LOW_MEMORY=1 cargo test --locked --target ${{ matrix.target }} --quiet
+      - name: 隔离环回验证已建立连接的精准断连
+        run: |
+          exe=$(cargo test --locked --target ${{ matrix.target }} --no-run --message-format=json |
+            jq -r 'select(.profile.test == true and .executable != null) | .executable')
+          test -x "$exe"
+          sudo unshare -n sh -eu -c '
+            ip link set lo up
+            ip addr add 11.0.0.1/32 dev lo
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups "$3" --ignored --exact state::migration::established_streams_survive_selective_reload
+          ' sh "$(id -u)" "$(id -g)" "$exe" | tee "$RUNNER_TEMP/selective.log"
+          grep -q "1 passed" "$RUNNER_TEMP/selective.log"
+          sudo unshare -n sh -eu -c '
+            ip link set lo up
+            exec setpriv --reuid="$1" --regid="$2" --clear-groups "$3" reality_subscription_roundtrip
+          ' sh "$(id -u)" "$(id -g)" "$exe" | tee "$RUNNER_TEMP/reality.log"
+          grep -q "1 passed" "$RUNNER_TEMP/reality.log"
+
+      - name: 隔离验证本机 TCP、QUIC、透明 UDP 与进程退出清理
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          command -v nft || sudo apt-get install -y nftables
+          cargo build --locked --target x86_64-unknown-linux-gnu
+          sh scripts/test-transparent.sh target/x86_64-unknown-linux-gnu/debug/rustclash
 
   apk-tools:
     name: 编译 OpenWrt apk-tools v3
@@ -175,35 +202,38 @@ jobs:
           VER="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
           node scripts/build-ipk.cjs "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1"
           sh scripts/build-apk.sh "target/${{ matrix.target }}/release/rustclash" "${{ matrix.arch }}" "$VER" "1" "$RUNNER_TEMP/apk-host/apk"
-          ls -lh dist/
+          stat -c "%n %s" "target/${{ matrix.target }}/release/rustclash" dist/*.ipk dist/*.apk | tee -a "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
-        if: matrix.arch == 'mipsel_24kc'
         with:
-          name: rustclash-mipsel_24kc
+          name: rustclash-${{ matrix.arch }}
           path: dist/*
           if-no-files-found: error
 
-  live:
-    name: 外网实测（REALITY 指纹 · QUIC/HTTP3，不阻断）
+  core:
+    name: 固定核心协议回归
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    continue-on-error: true
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: 校验锁定的核心版本
+        run: grep -F 'rillroute?tag=v0.7.2#411093ffcac7974b946296bdd5a0ea6465203ffa' Cargo.lock
+      - uses: actions/checkout@v6
         with:
-          key: test-x86_64-unknown-linux-gnu
-          save-if: false
-      - name: 运行需要公网 TCP/UDP 443 的测试
-        run: cargo test --locked -- --ignored --nocapture
+          repository: longwudf/rillroute
+          ref: 411093ffcac7974b946296bdd5a0ea6465203ffa
+          path: .ci/core
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: 背压、会话回收、认证、帧长度及来源 DNS
+        working-directory: .ci/core
+        run: cargo test --locked -p rillroute-core --lib --no-default-features --features yaml,dns,redirect,quic,embedded-geosite,udp,reality,vision,tproxy
 
   ci-ok:
     name: CI 全部通过
     if: ${{ always() }}
-    needs: [static, test, package]
+    needs: [static, test, package, core]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

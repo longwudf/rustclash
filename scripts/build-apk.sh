@@ -5,7 +5,7 @@ set -eu
 
 BIN_PATH="${1:-}"
 ARCH="${2:-aarch64_generic}"
-VERSION="${3:-1.0.4}"
+VERSION="${3:-1.1.0}"
 RELEASE="${4:-1}"
 APK_BIN="${5:-apk}"
 

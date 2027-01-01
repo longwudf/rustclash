@@ -10,13 +10,13 @@
 
 MT7621 设备可选 `mipsel_24kc`。请同时核对固件和软件源架构，区分大端与小端。登录 GitHub 后，在 [CI](https://github.com/longwudf/rustclash/actions/workflows/ci.yml) 的成功运行中下载 `rustclash-mipsel_24kc`，其中包含 APK、IPK 和压缩包。旧版 Release 不会补发新架构包。Linux x86_64 开发机可用 `sh scripts/build-mipsel.sh` 复现构建，需要 rustup、curl、zstd、binutils 和 qemu-user。
 
-`rustclash.config.low_memory` 默认为 `auto`，内存不超过 256 MiB 时最多同时测速 2 个节点，保留 120 条事件和 60 个速度采样点。设为 `1` 强制启用，设为 `0` 关闭，重启服务生效。代理连接上限独立计算，192 至 768 MiB（不含）为 160 条。单向关闭后，另一方向仍持续传输时不会按固定时长强制断开。
+`rustclash.config.low_memory` 默认为 `auto`，内存不超过 256 MiB 时最多同时测速 2 个节点，面板最多返回最近 120 条事件和 60 个速度采样点，核心内部缓存上限见[迁移说明](core-migration.md)。设为 `1` 强制启用，设为 `0` 关闭，重启服务生效。代理连接上限独立计算，192 至 768 MiB（不含）为 160 条。单向关闭后，另一方向仍持续传输时不会按固定时长强制断开。
 
 ### 管理认证与网络接管
 
 - LuCI 管理员进入「服务 → RustClash」，选择「使用 LuCI 身份进入面板」。签发操作需要 rpcd 允许执行对应的 init 命令。一次性凭据 30 秒内有效，面板会话最长 30 分钟，刷新或会话过期后从 LuCI 重新进入。退出 LuCI 不会撤销已签发的独立会话，请在共用设备上关闭面板。
 - LuCI 分开显示核心进程、DNS 配置及 Fake-IP 验证、透明代理规则。点击面板「检测出口联网」可使用配置的测速地址验证出口。该项不能覆盖所有终端，使用加密 DNS 的设备仍可能绕过普通 DNS 接管。
-- fw4 下启用透明代理和 DNS 接管后，LAN 发往公网的 IPv4 TCP/UDP 53 请求转交本机 DNS。Fake-IP 和 Google 缓存地址段的 UDP 443 会被拒绝，以便支持回退的客户端使用 TCP。仅支持 UDP 的应用可能受影响。
+- fw4 下启用透明代理和 DNS 接管后，LAN 发往公网的 IPv4 TCP/UDP 53 请求转交本机 DNS。默认模式下 Fake-IP 和缓存地址段的 UDP 443 会被拒绝，以便支持回退的客户端使用 TCP。仅支持 UDP 的应用可能受影响。
 - 脚本读取运行配置的 `conf-dir`，支持旧版目录和实例目录。多实例时从 `/var/etc/dnsmasq.conf.*` 文件名选择 LAN 对应的后缀，设置 `rustclash.config.dnsmasq_instance`。如果生成的配置中有显式全局上游、同名文件或实例不明确，脚本会中止接管。先备份 DHCP 设置，将全局 DNS 移到独立的 resolv 文件并配置 `resolvfile`，保留分域规则，或关闭 `hijack_dns` 自行管理。脚本不改写 DHCP 的 UCI 配置。
 - 进程退出时会移除本服务的防火墙规则和 DNS 片段。可执行 `/etc/init.d/rustclash check_network` 和 `logread -e rustclash` 检查结果。更新订阅失败时保留该来源的节点和最后成功更新时间，定时更新错误可在事件中查看。
 
@@ -28,19 +28,19 @@ MT7621 设备可选 `mipsel_24kc`。请同时核对固件和软件源架构，�
 
 ### 方式一：安装 `.apk` 包（OpenWrt APK 固件）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.apk`（如 `rustclash_1.0.4-r1_aarch64_generic.apk`，可用 `apk --print-arch` 确认架构），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.apk`（如 `rustclash_1.0.6-r2_aarch64_generic.apk`，可用 `apk --print-arch` 确认架构），上传到路由器 `/tmp/` 后执行：
 
 ```sh
-apk add --allow-untrusted /tmp/rustclash_1.0.4-r1_aarch64_generic.apk
+apk add --allow-untrusted /tmp/rustclash_1.0.6-r2_aarch64_generic.apk
 ```
 
 ### 方式二：安装 `.ipk` 包（OpenWrt opkg 固件）
 
-从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.4-1_aarch64_generic.ipk`，可用 `opkg print-architecture` 确认架构），上传到路由器 `/tmp/` 后执行：
+从 [Releases](https://github.com/longwudf/rustclash/releases) 下载对应架构的 `.ipk`（如 `rustclash_1.0.6-2_aarch64_generic.ipk`，可用 `opkg print-architecture` 确认架构），上传到路由器 `/tmp/` 后执行：
 
 ```sh
 opkg update
-opkg install /tmp/rustclash_1.0.4-1_aarch64_generic.ipk
+opkg install /tmp/rustclash_1.0.6-2_aarch64_generic.ipk
 ```
 
 安装完成后会自动启用并启动服务：
@@ -52,7 +52,7 @@ opkg install /tmp/rustclash_1.0.4-1_aarch64_generic.ipk
 压缩包中的脚本依赖 OpenWrt 的目录结构和服务管理工具。请在解压前核对校验值。
 
 ```sh
-tar -xzf rustclash-1.0.4-linux-aarch64_generic.tar.gz
+tar -xzf rustclash-1.0.6-linux-aarch64_generic.tar.gz
 cd rustclash && ./install.sh
 ```
 
@@ -127,3 +127,23 @@ config rustclash 'config'
 ## 自动选优与故障切换
 
 可在 **控制面板 → 策略组与节点** 中点击「⚡ 新建自动选优」或在导入订阅时勾选自动生成，按「所有订阅 / 指定订阅 / 手选节点池」创建 `url-test` 自动选优或 `fallback` 故障切换组。支持不限节点数 4 并发测速队列、阈值防抖、故障即刻切换、保存后自动加入主策略组并立即触发首轮测速。
+
+### IPv4 透明接管选项
+
+在 /etc/config/rustclash 的 config 段设置，修改后执行 `/etc/init.d/rustclash restart`。先备份配置并保留本机管理入口。
+
+| 选项 | 默认值 | 用法 |
+|---|---|---|
+| proxy_router | 1 | 同时处理本机 OUTPUT；0 仅处理 LAN |
+| routing_mark | 354 | 非零十进制出站标记，必须与其他服务和 tproxy_mark 区分 |
+| redirect_mode | fakeip | fakeip 处理映射池、预设消息服务地址和特定缓存端口；all 处理公网 TCP；custom 仅处理指定范围 |
+| redirect_cidrs | 空 | custom 时必填，如 `198.18.0.0/16, 11.0.0.0/8`。需要映射时请包含映射池 |
+| quic_reject | 1 | 阻断匹配范围的 UDP 443，0 放行。开启透明 UDP 后停用阻断 |
+| transparent_udp | 0 | 依赖 transparent_tcp、fw4、nftables、kmod-nft-tproxy、ip-full 和支持 UDP 的出口 |
+| tproxy_port | 7893 | 仅绑定回环，用于接收透明 UDP |
+| tproxy_mark | 1 | 仅用于本机策略重路由及 TPROXY |
+| tproxy_table | 100 | 选择未占用的专用表（1–252），预留规则优先级 10354 |
+
+私网、回环、保留地址和 LAN 直连网段绕过接管。all 会增加连接和内存负担，实际出口由域名嗅探、规则及国内 IP 数据决定。fw3 提供 TCP 与 UDP 443 阻断，不支持透明 UDP。检查 `/etc/init.d/rustclash check_network`、`ip -4 rule` 和 `nft list table inet rustclash`。停用透明 UDP 并重启即可恢复默认 TCP 模式。
+
+直接运行可使用 `--routing-mark 354` 或 RUSTCLASH_ROUTING_MARK。指定 LAN 的 --redir-addr 会同时绑定对应回环端口。--tproxy-addr 需要系统透明代理权限，直接运行不会修改防火墙。

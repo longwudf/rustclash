@@ -1,23 +1,8 @@
 mod auth;
-mod config;
-mod dns;
-mod geosite;
-mod groups;
-mod health;
-mod inbound;
-mod netutil;
-mod outbound;
-mod quic_crypto;
-mod reality;
-mod rules;
-mod shadowtls;
 mod state;
-mod sub;
-mod telemetry;
-mod tls;
-mod transport;
 mod web;
-
+use rillroute_core::{dns, geosite, netutil, outbound, rules, tls, transport};
+use state::{config, sub};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 
@@ -25,6 +10,8 @@ struct CliArgs {
     web_addr: SocketAddr,
     dns_addr: SocketAddr,
     redir_addr: SocketAddr,
+    tproxy_addr: Option<SocketAddr>,
+    routing_mark: Option<u32>,
     lan_ip: IpAddr,
     upstream_dns: SocketAddr,
     data_dir: PathBuf,
@@ -33,7 +20,10 @@ struct CliArgs {
 }
 
 fn detect_openwrt_upstream_dns() -> Option<SocketAddr> {
-    for path in ["/tmp/resolv.conf.d/resolv.conf.auto", "/tmp/resolv.conf.auto"] {
+    for path in [
+        "/tmp/resolv.conf.d/resolv.conf.auto",
+        "/tmp/resolv.conf.auto",
+    ] {
         if let Ok(txt) = std::fs::read_to_string(path) {
             for line in txt.lines() {
                 let t = line.trim();
@@ -62,7 +52,9 @@ fn parse_args() -> CliArgs {
     let mut redir_addr: SocketAddr = std::env::var("RUSTCLASH_REDIR_ADDR")
         .ok()
         .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 7892));
+        .unwrap_or_else(|| SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 7892));
+    let mut routing_mark = std::env::var("RUSTCLASH_ROUTING_MARK").ok();
+    let mut tproxy_addr = None;
     let mut lan_ip: IpAddr = std::env::var("RUSTCLASH_LAN_IP")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -92,7 +84,10 @@ fn parse_args() -> CliArgs {
     while i < args.len() {
         match args[i].as_str() {
             "-v" | "--version" => {
-                println!("RustClash v{} (Pure Rust OpenWrt Edition)", env!("CARGO_PKG_VERSION"));
+                println!(
+                    "RustClash v{} (Pure Rust OpenWrt Edition)",
+                    env!("CARGO_PKG_VERSION")
+                );
                 std::process::exit(0);
             }
             "-h" | "--help" => {
@@ -102,7 +97,9 @@ fn parse_args() -> CliArgs {
                      Options:\n\
                        --web-addr <IP:PORT>       Web UI & Clash API (default 127.0.0.1:9090)\n\
                        --dns-addr <IP:PORT>       DNS listener (default 127.0.0.1:7874)\n\
-                       --redir-addr <IP:PORT>     Transparent TCP redirect (default 0.0.0.0:7892)\n\
+                       --redir-addr <IP:PORT>     Transparent TCP redirect (default 127.0.0.1:7892)\n\
+                       --routing-mark <u32>       Linux SO_MARK (nonzero)\n\
+                       --tproxy-addr <IP:PORT>    Linux TPROXY\n\
                        --lan-ip <IP>              Router LAN IPv4 for mixed proxy/PAC (default 0.0.0.0)\n\
                        --upstream-dns <IP:PORT>   Upstream DNS (default auto from resolv.conf.auto)\n\
                        --data-dir <DIR>           Config/data dir (default /etc/rustclash)\n\
@@ -122,6 +119,28 @@ fn parse_args() -> CliArgs {
                 i += 1;
                 if let Ok(a) = args[i].parse() {
                     dns_addr = a;
+                }
+            }
+            "--routing-mark" | "--tproxy-addr" => {
+                let key = &args[i];
+                i += 1;
+                let Some(value) = args.get(i) else {
+                    eprintln!("{key} 缺少参数");
+                    std::process::exit(2);
+                };
+                if key == "--routing-mark" {
+                    routing_mark = Some(value.clone());
+                } else {
+                    tproxy_addr = Some(
+                        value
+                            .parse::<SocketAddr>()
+                            .ok()
+                            .filter(|a| !a.ip().is_unspecified() && a.port() != 0)
+                            .unwrap_or_else(|| {
+                                eprintln!("需要明确的 TPROXY 监听地址");
+                                std::process::exit(2)
+                            }),
+                    );
                 }
             }
             "--redir-addr" if i + 1 < args.len() => {
@@ -162,7 +181,28 @@ fn parse_args() -> CliArgs {
     CliArgs {
         web_addr,
         dns_addr,
-        redir_addr,
+        redir_addr: if redir_addr.ip().is_unspecified() {
+            SocketAddr::new(
+                if lan_ip.is_unspecified() {
+                    IpAddr::V4(Ipv4Addr::LOCALHOST)
+                } else {
+                    lan_ip
+                },
+                redir_addr.port(),
+            )
+        } else {
+            redir_addr
+        },
+        routing_mark: routing_mark.map(|v| {
+            v.parse::<u32>()
+                .ok()
+                .filter(|m| *m != 0)
+                .unwrap_or_else(|| {
+                    eprintln!("routing-mark 必须为非零 u32");
+                    std::process::exit(2)
+                })
+        }),
+        tproxy_addr,
         lan_ip,
         upstream_dns,
         data_dir,
@@ -187,40 +227,36 @@ async fn async_main() -> std::io::Result<()> {
     let cli = parse_args();
     std::fs::create_dir_all(&cli.data_dir)?;
 
-    let roots_ok = tls::init_roots(&cli.data_dir.to_string_lossy());
-    eprintln!("RustClash v1.0.6 starting (system CA roots loaded: {roots_ok})");
-
-    let state = state::AppState::init(
-        cli.lan_ip,
-        cli.upstream_dns,
-        cli.data_dir,
-        cli.assets_dir,
-        cli.lan_bridge,
-    );
-
     let (dns_addr, redir_addr, web_addr) = (cli.dns_addr, cli.redir_addr, cli.web_addr);
-    let token = auth::load_token(&state.data_dir, &state.config.read().unwrap().controller_secret)?;
-
-    // Bind every mandatory socket before serving health or handing DNS to the router.
-    let udp = tokio::net::UdpSocket::bind(dns_addr).await?;
-    let tcp = tokio::net::TcpListener::bind(dns_addr).await?;
-    let redir = tokio::net::TcpListener::bind(redir_addr).await?;
     let web = tokio::net::TcpListener::bind(web_addr).await?;
-    let (health, udp_probe, tcp_probe, redir_probe) = health::Health::new();
-    state.start_background_tasks();
+    let state = state::AppState::init(cli)
+        .await
+        .map_err(std::io::Error::other)?;
+    let token = auth::load_token(
+        &state.data_dir,
+        &state.config.read().unwrap().controller_secret,
+    )?;
     if let Some(path) = std::env::var_os("RUSTCLASH_READY_FILE") {
+        if (std::env::var("RUSTCLASH_NFT_CACHED").as_deref() == Ok("1")
+            || std::env::var_os("RUSTCLASH_IPT_ACTIVE").is_some())
+            && !state.config.read().unwrap().enabled
+        {
+            let mut marker = path.clone();
+            marker.push(".paused");
+            std::fs::write(marker, b"")?;
+        }
+        if state.health().await.0 != 200 {
+            return Err(std::io::Error::other("监听器未就绪"));
+        }
         std::fs::write(path, std::process::id().to_string())?;
     }
-    eprintln!("RustClash listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
-    // No detached core tasks. If any listener fails, stop serving /health and let
-    // the host supervisor restore networking and restart this process.
+    eprintln!("RustClash v1.1.0 listening: web={web_addr} dns={dns_addr} redir={redir_addr}");
     let result = tokio::select! {
-        r = dns::run_dns_servers(udp, tcp, state.dns.clone(), udp_probe, tcp_probe) => r,
-        r = inbound::run_redirect_server(redir, state.clone(), redir_probe) => r,
-        r = web::run_web_server(web, state.clone(), std::sync::Arc::new(health), token) => r,
-        _ = wait_for_shutdown(&state) => Ok(()),
+        r=web::run_web_server(web,state.clone(),token)=>r,
+        _=wait_for_shutdown(&state)=>Ok(()),
+        _=state.background()=>Err(std::io::Error::other("引擎监听异常")),
     };
-    state.telemetry.disconnect_all();
+    state.engine.shutdown().await;
     result
 }
 
@@ -236,7 +272,7 @@ async fn wait_for_shutdown(_state: &std::sync::Arc<state::AppState>) {
                 _ = sigterm.recv() => break,
                 _ = sigint.recv() => break,
                 _ = sighup.recv() => {
-                    _state.reload_from_disk();
+                    if let Err(e)=_state.reload_from_disk().await {_state.engine.telemetry().log("错误","热重载",&e);}
                 }
             }
         }
